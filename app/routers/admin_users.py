@@ -15,7 +15,7 @@ from ..models import (User, UserLibraryAccess, Library, Meta, Session as AuthSes
                       PlayEvent, SubsonicKey, SubsonicStar)
 from ..security import new_invite, norm_email
 from .. import config, mailer
-from ..deps import require_admin, create_session
+from ..deps import require_admin, require_user, create_session
 from ..instellingen import servernaam as _servernaam
 from ..account_wissen import wis_gebruiker
 
@@ -188,6 +188,12 @@ SCHAKELAARS: dict[str, tuple[str, bool]] = {
     "subsonic": ("subsonic_aan", True),
     # Het weekschema (app/radio/programma.py). Uit = de hele dag de gewone mix.
     "radio-programmering": ("radio_programma_aan", True),
+    # Kerstradio: van 1 t/m 26 december draait de radio de hele dag kerstmuziek
+    # (app/radio/programma.py). Eén keer aanzetten, daarna elk jaar vanzelf.
+    "radio-kerst": ("radio_kerst_aan", False),
+    # De wekelijkse samenvatting per mail (beheer._weekmail_ronde). Alleen
+    # voor wie hem zelf aanzet; dit is de hoofdkraan.
+    "weekmail": ("weekmail_aan", True),
 }
 
 # ── Getallen ─────────────────────────────────────────────────────────────────
@@ -205,6 +211,12 @@ GETALLEN: dict[str, tuple[str, int, int, int]] = {
     "radio-praat-elke": ("radio_praat_elke", 3, 2, 10),        # uiterlijk elk zoveelste nummer een break
     "radio-artiest-afstand": ("radio_artiest_afstand", 8, 2, 30),   # nummers tussen dezelfde artiest
     "radio-herhaal-uur": ("radio_herhaal_uur", 6, 1, 48),      # uren voor een nummer terug mag komen
+    # Na zoveel dagen zonder gebruik is een login verlopen (deps._idle_ttl).
+    "afmelden-na-dagen": ("afmelden_na_dagen", 180, 7, 365),
+    # Buitenshuis (via het openbare adres) hooguit zoveel kbps; 0 = geen grens.
+    "max-kbps-buiten": ("max_kbps_buiten", 0, 0, 320),
+    # Zoveel apparaten per account tegelijk; 0 = geen grens. Beheerders tellen niet.
+    "max-streams": ("max_streams", 0, 0, 10),
 }
 
 
@@ -385,6 +397,42 @@ def zet_servergetal(body: GetalBody, _: User = Depends(require_admin)):
         db.close()
 
 
+
+class MededelingBody(BaseModel):
+    tekst: str = ""
+
+
+@router.get("/admin/server/mededeling")
+def lees_mededeling(_: User = Depends(require_admin)):
+    db = SessionLocal()
+    try:
+        rij = db.get(Meta, "mededeling")
+        try:
+            m = json.loads(rij.value) if rij and rij.value else {}
+        except Exception:
+            m = {}
+        return {"tekst": str(m.get("tekst") or ""), "id": str(m.get("id") or "")}
+    finally:
+        db.close()
+
+
+@router.post("/admin/server/mededeling")
+def zet_mededeling(body: MededelingBody, _: User = Depends(require_admin)):
+    """Zet (of wis, met lege tekst) de mededeling bovenaan Home voor iedereen."""
+    tekst = (body.tekst or "").strip()[:400]
+    db = SessionLocal()
+    try:
+        rij = db.get(Meta, "mededeling")
+        waarde = json.dumps({"tekst": tekst, "id": str(int(time.time()))}) if tekst else ""
+        if rij:
+            rij.value = waarde
+        else:
+            db.add(Meta(key="mededeling", value=waarde))
+        db.commit()
+        return {"tekst": tekst}
+    finally:
+        db.close()
+
 @router.post("/admin/server/winkelstand")
 def zet_winkelstand(body: FlagBody, _: User = Depends(require_admin)):
     """De winkelstand los. Blijft bestaan voor een app die de lijst nog niet kent."""
@@ -532,8 +580,14 @@ def reinvite(user_id: int, admin: User = Depends(require_admin)):
         user = db.get(User, user_id)
         if not user:
             raise HTTPException(status_code=404, detail="Brûker net fûn")
+        if user.id == admin.id:
+            raise HTTPException(status_code=400, detail="Je kunt jezelf niet opnieuw uitnodigen")
+        _guard_owner(user)
+        _guard_last_admin(db, user)
         user.invite_token = new_invite()
         user.password_hash = None  # force them to set a new password
+        # Wie opnieuw uitgenodigd wordt, is overal uitgelogd.
+        db.query(AuthSession).filter(AuthSession.user_id == user.id).delete()
         db.commit()
         mailed = mailer.send_invite(
             user.email, user.invite_token,
@@ -772,5 +826,84 @@ def import_plex_likes(body: PlexImportBody, admin: User = Depends(require_admin)
             pl.updated_at = now
         db.commit()
         return {"plexRated": len(liked), "matched": len(matched), "imported": added}
+    finally:
+        db.close()
+
+
+
+# ── Standaard voor nieuwe gebruikers + Wrapped ───────────────────────────────
+class StandaardBody(BaseModel):
+    taal: str = ""
+    accent: str = ""
+    jltDicht: bool = False
+    wrappedVanaf: str = ""
+
+
+def lees_standaard(db) -> dict:
+    rij = db.get(Meta, "standaard_nieuw")
+    try:
+        d = json.loads(rij.value) if rij and rij.value else {}
+    except Exception:
+        d = {}
+    return {"taal": str(d.get("taal") or ""), "accent": str(d.get("accent") or ""),
+            "jltDicht": bool(d.get("jltDicht")), "wrappedVanaf": str(d.get("wrappedVanaf") or "")}
+
+
+@router.get("/admin/server/standaard")
+def get_standaard(_: User = Depends(require_admin)):
+    db = SessionLocal()
+    try:
+        return lees_standaard(db)
+    finally:
+        db.close()
+
+
+@router.post("/admin/server/standaard")
+def zet_standaard(body: StandaardBody, _: User = Depends(require_admin)):
+    import re
+    vanaf = (body.wrappedVanaf or "").strip()
+    if vanaf and not re.fullmatch(r"(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])", vanaf):
+        raise HTTPException(400, "Datum als MM-DD, bijvoorbeeld 12-01")
+    d = {"taal": (body.taal or "")[:10], "accent": (body.accent or "")[:20],
+         "jltDicht": bool(body.jltDicht), "wrappedVanaf": vanaf}
+    db = SessionLocal()
+    try:
+        rij = db.get(Meta, "standaard_nieuw")
+        if rij:
+            rij.value = json.dumps(d)
+        else:
+            db.add(Meta(key="standaard_nieuw", value=json.dumps(d)))
+        db.commit()
+        return d
+    finally:
+        db.close()
+
+
+# ── Weekmail: per gebruiker aan of uit (standaard uit) ───────────────────────
+class WeekmailBody(BaseModel):
+    aan: bool
+
+
+@router.get("/me/weekmail")
+def get_weekmail(user: User = Depends(require_user)):
+    db = SessionLocal()
+    try:
+        rij = db.get(Meta, f"weekmail:{user.id}")
+        return {"aan": bool(rij and rij.value == "1"), "server": schakelaar(db, "weekmail")}
+    finally:
+        db.close()
+
+
+@router.post("/me/weekmail")
+def zet_weekmail(body: WeekmailBody, user: User = Depends(require_user)):
+    db = SessionLocal()
+    try:
+        rij = db.get(Meta, f"weekmail:{user.id}")
+        if rij:
+            rij.value = "1" if body.aan else "0"
+        else:
+            db.add(Meta(key=f"weekmail:{user.id}", value="1" if body.aan else "0"))
+        db.commit()
+        return {"aan": bool(body.aan)}
     finally:
         db.close()

@@ -22,7 +22,7 @@ GEHEIM = ("token", "password", "wachtwoord", "pass", "secret", "image")
 
 def _schoon(waarde):
     if isinstance(waarde, dict):
-        return {k: ("•••" if any(g in k.lower() for g in GEHEIM) else _schoon(v)) for k, v in waarde.items()}
+        return {k: ("•••" if any(g in k.lower() for g in GEHEIM) or k.lower() == "arl" else _schoon(v)) for k, v in waarde.items()}
     if isinstance(waarde, list):
         return [_schoon(v) for v in waarde[:20]]
     if isinstance(waarde, str) and len(waarde) > 200:

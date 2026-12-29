@@ -323,7 +323,10 @@ def reset_password(body: ResetBody, request: Request):
         user.password_hash = hash_password(body.password)
         user.reset_token = None       # one shot
         user.reset_expires_at = 0
-        user.is_active = True
+        # Niet weer actief maken: een link van vóór het uitzetten door een
+        # beheerder mag het account niet terugbrengen. En alle oude sessies weg:
+        # een gestolen sleutel werkt na een nieuw wachtwoord niet meer.
+        db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
         db.commit()
 
         _clear_failures({_ip_key(request)[0]: 0, f"user:{user.email}": 0})
@@ -390,6 +393,9 @@ def register(body: RegisterBody, request: Request):
     email = norm_email(body.email)
     if not email or "@" not in email:
         raise HTTPException(status_code=400, detail="Ferkeard e-mailadres")
+    # Zelfde eis als bij wachtwoord herstellen (een leeg wachtwoord ging erdoor).
+    if len(getattr(body, "password", "") or "") < 6:
+        raise HTTPException(status_code=400, detail="Wachtwoord moet minstens 6 tekens zijn")
     db = SessionLocal()
     try:
         if db.query(User).filter(User.email == email).first():
@@ -441,10 +447,13 @@ class SetupBody(BaseModel):
 
 
 def _setup_required(db) -> bool:
-    """True while no admin account has a usable password yet (first-run)."""
-    return db.query(User).filter(
-        User.is_admin == True, User.password_hash.isnot(None)  # noqa: E712
-    ).first() is None
+    """True while no account at all has a usable password yet (first-run).
+
+    Eerder: "geen beheerder met wachtwoord". Dan ging de open setup weer aan als
+    de enige beheerder zichzelf opnieuw uitnodigde of verwijderde — en kon
+    iedereen op internet zich tot beheerder maken. Nu alleen op een server waar
+    nog nooit iemand een wachtwoord had."""
+    return db.query(User).filter(User.password_hash.isnot(None)).first() is None
 
 
 @router.get("/auth/setup-state")
@@ -566,6 +575,9 @@ def delete_me(user: User = Depends(require_user)):
         u = db.get(User, user.id)
         if not u:
             raise HTTPException(status_code=404, detail="User not found")
+        if u.is_admin and u.is_active and db.query(User).filter(
+                User.is_admin == True, User.is_active == True).count() <= 1:  # noqa: E712
+            raise HTTPException(status_code=400, detail="Je bent de laatste beheerder — wijs eerst iemand anders aan")
         wis_gebruiker(db, u)
         db.commit()
         return {"ok": True}

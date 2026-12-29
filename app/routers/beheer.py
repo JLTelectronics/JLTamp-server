@@ -280,9 +280,8 @@ def meldingen_opruimen(ouderDan: int = Body(30, embed=True), user: User = Depend
 def onderhoud(user: User = Depends(require_admin)):
     db = SessionLocal()
     try:
-        from .appversion import _lees, _lees_achtergrond
+        from .appversion import _lees, achtergrond_status
         eis = _lees(db)
-        achtergrond = _lees_achtergrond(db)
         zonder_gain = db.query(func.count(Track.id)).filter(Track.gain_db.is_(None)).scalar() or 0
         alle = db.query(func.count(Track.id)).scalar() or 0
     finally:
@@ -303,7 +302,7 @@ def onderhoud(user: User = Depends(require_admin)):
         db_grootte = 0
     return {
         "appEis": {p: eis.get(p) or {} for p in ("ios", "android")},
-        "appBackground": {"mode": achtergrond},
+        "appBackground": achtergrond_status(db),
         "luidheid": {**luid, "zonder": int(zonder_gain), "alle": int(alle)},
         "top40": top40,
         "database": {"grootte": db_grootte},
@@ -843,6 +842,51 @@ def _controleer():
         _voeg_waarschuwing("meldingen", f"{n} fout- en vastlopermeldingen in het afgelopen uur.")
 
 
+_WEEKMAIL = {"dag": ""}
+
+
+def _weekmail_ronde():
+    """Maandag tussen 9 en 10: wie de weekmail aan heeft krijgt zijn week."""
+    lt = time.localtime()
+    dag = time.strftime("%Y-%m-%d")
+    if lt.tm_wday != 0 or lt.tm_hour != 9 or _WEEKMAIL["dag"] == dag:
+        return
+    _WEEKMAIL["dag"] = dag
+    from .admin_users import schakelaar
+    from ..models import Meta
+    from .. import mailer
+    from ..instellingen import servernaam
+    db = SessionLocal()
+    try:
+        if not schakelaar(db, "weekmail") or not mailer.mail_aan():
+            return
+        sinds = int(time.time()) - 7 * 86400
+        for rij in db.execute(select(Meta).where(Meta.key.like("weekmail:%"))).scalars().all():
+            if rij.value != "1":
+                continue
+            try:
+                uid = int(rij.key.split(":", 1)[1])
+            except ValueError:
+                continue
+            u = db.get(User, uid)
+            if not u or not u.is_active or not u.email:
+                continue
+            waar = (PlayEvent.user_id == uid, PlayEvent.started_at >= sinds, PlayEvent.completed.is_(True))
+            plays, ms = db.execute(select(func.count(PlayEvent.id), func.sum(PlayEvent.listened_ms)).where(*waar)).one()
+            if not plays:
+                continue
+            art = db.execute(select(PlayEvent.artist_name, func.count(PlayEvent.id)).where(*waar)
+                             .group_by(PlayEvent.artist_name).order_by(func.count(PlayEvent.id).desc()).limit(1)).first()
+            top = db.execute(select(PlayEvent.track_title, PlayEvent.artist_name, func.count(PlayEvent.id)).where(*waar)
+                             .group_by(PlayEvent.track_id).order_by(func.count(PlayEvent.id).desc()).limit(5)).all()
+            mailer.send_week(u.email, u.display_name or u.email.split("@")[0], servernaam(), {
+                "plays": int(plays), "ms": int(ms or 0), "artiest": (art[0] if art else ""),
+                "nummers": [{"title": t or "", "artist": a or ""} for t, a, _ in top],
+            })
+    finally:
+        db.close()
+
+
 def _nachtwerk():
     """Elke vijf minuten de controle; tussen 4 en 5 uur 's nachts de back-up."""
     from .admin_users import schakelaar, getal
@@ -865,6 +909,10 @@ def _nachtwerk():
                 if aan:
                     maak_backup("auto")
                     _opruimen_auto(bewaren)
+        except Exception:
+            pass
+        try:
+            _weekmail_ronde()
         except Exception:
             pass
 

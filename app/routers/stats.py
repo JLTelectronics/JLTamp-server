@@ -38,7 +38,7 @@ def _scope_user(db, user: User, user_id: int | None) -> int | None:
 
 
 def _since(days: int) -> int:
-    return int(time.time()) - max(1, days) * 86400
+    return int(time.time()) - max(1, min(int(days or 1), 36500)) * 86400
 
 
 def _events(scoped_user: int | None, days: int):
@@ -78,7 +78,7 @@ def history_log(user: User = Depends(require_user), user_id: int | None = None,
             )
 
         stmt = matching(_events(scoped, days)).order_by(PlayEvent.started_at.desc()) \
-            .offset(max(0, start)).limit(min(500, limit))
+            .offset(max(0, start)).limit(max(1, min(500, limit)))
         rows = list(db.execute(stmt).scalars())
         total = db.execute(
             matching(
@@ -228,10 +228,64 @@ def users_overview(user: User = Depends(require_user), days: int = 30):
         db.close()
 
 
+@router.get("/stats/offline")
+def slim_offline(user: User = Depends(require_user), days: int = 120, limit: int = 400):
+    """Wat de app vanzelf offline houdt ("slim offline"): je eigen meest
+    beluisterde nummers, het zwaarst bovenaan. De app downloadt van boven af tot
+    zijn opslaggrens vol is, dus de volgorde is de hele afspraak.
+
+    Een luisterbeurt telt vanaf 30 seconden (of helemaal afgespeeld), zoals bij
+    de jaarlijsten; een skip zegt niets over wat je onderweg wilt hebben. Wat in
+    je "My Top Songs"-lijst staat komt erachteraan, zodat een stil jaar toch een
+    gevulde telefoon geeft."""
+    from ..models import Playlist, PlaylistItem
+    from ..serializers import track_dict
+    limit = max(1, min(1000, limit))
+    db = SessionLocal()
+    try:
+        rows = db.execute(
+            select(PlayEvent.track_id, func.count(PlayEvent.id).label("n"),
+                   func.sum(PlayEvent.listened_ms).label("ms"))
+            .where(PlayEvent.user_id == user.id, PlayEvent.started_at >= _since(days),
+                   (PlayEvent.listened_ms >= 30000) | PlayEvent.completed.is_(True))
+            .group_by(PlayEvent.track_id)
+            .order_by(func.count(PlayEvent.id).desc(), func.sum(PlayEvent.listened_ms).desc())
+            .limit(limit)
+        ).all()
+        ids = [r[0] for r in rows]
+        lijst = db.execute(
+            select(PlaylistItem.track_id)
+            .join(Playlist, Playlist.id == PlaylistItem.playlist_id)
+            .where(Playlist.user_id == user.id, Playlist.title.like("My Top Songs%"))
+            .order_by(Playlist.updated_at.desc(), PlaylistItem.position)
+        ).scalars().all()
+        gezien = set(ids)
+        for tid in lijst:
+            if tid not in gezien and len(ids) < limit:
+                ids.append(tid); gezien.add(tid)
+        tracks = {t.id: t for t in db.execute(select(Track).where(Track.id.in_(ids))).scalars()}
+        volgorde = [tracks[i] for i in ids if i in tracks]
+        bieb = getattr(user, "_bieb", None)
+        if bieb:
+            # Bieb-knop op FLAC: dezelfde nummers als FLAC-versie downloaden. Zonder
+            # FLAC-versie het origineel, anders valt er onderweg muziek weg.
+            from ..bieb_versie import in_bieb
+            volgorde = [f or o for o, f in zip(volgorde, in_bieb(db, volgorde, bieb))]
+        gezien_t, items = set(), []
+        for t in volgorde:
+            if t.id not in gezien_t:
+                gezien_t.add(t.id); items.append(track_dict(t))
+        return {"size": len(items), "Metadata": items}
+    finally:
+        db.close()
+
+
 @router.get("/stats/activity")
 def activity(user: User = Depends(require_user), user_id: int | None = None, days: int = 30):
     """Plays and listening time per day — the dashboard's chart. Days with no
     listening are returned as zeroes so the chart has no holes in it."""
+    # Begrensd: per dag een regel, en days=100000000 vrat het geheugen op.
+    days = max(1, min(int(days or 30), 3650))
     db = SessionLocal()
     try:
         scoped = _scope_user(db, user, user_id)
@@ -310,6 +364,145 @@ def _period_bounds(period: str, year: int) -> tuple[int, int]:
 
 PERIODS = ("year", "spring", "summer", "autumn", "winter")
 
+
+
+# ── Jaaroverzicht: de extra's (zoals Spotify Wrapped) ───────────────────────
+# Losse functie op een sessie, zodat hij te testen is zonder de hele route.
+_GENRE_SPLIT = None
+
+
+def _genre_delen(g: str) -> list[str]:
+    import re
+    global _GENRE_SPLIT
+    if _GENRE_SPLIT is None:
+        _GENRE_SPLIT = re.compile(r"\s*[;,/|]\s*")
+    return [x.strip() for x in _GENRE_SPLIT.split(g or "") if x.strip()]
+
+
+def wrapped_extra(db, user_id: int | None, start: int, end: int, *, year: int,
+                  plays: int, artists: int, top_artist: dict | None,
+                  top_track_share: float, favourite_hour: int | None) -> dict:
+    """Genres, tijdperk, reeks, nieuwe artiesten, fan-rang en luistertype.
+
+    Alles uit dezelfde PlayEvent-rijen als de rest van het jaaroverzicht; er
+    wordt niets nieuws bijgehouden. De fan-rang vergelijkt alleen aantallen
+    (nooit namen) en pas vanaf drie luisteraars, anders zegt hij niets.
+    """
+    import math
+    from datetime import date
+
+    def filt(stmt, met_gebruiker=True):
+        stmt = stmt.where(PlayEvent.started_at >= start, PlayEvent.started_at <= end,
+                          PlayEvent.completed.is_(True))
+        if met_gebruiker and user_id is not None:
+            stmt = stmt.where(PlayEvent.user_id == user_id)
+        return stmt
+
+    # Genres: een nummer kan er meer hebben ("Rock; Pop").
+    tel: dict[str, list] = {}
+    for g, n in db.execute(filt(
+        select(Track.genre, func.count(PlayEvent.id))
+        .join(Track, Track.id == PlayEvent.track_id)).group_by(Track.genre)).all():
+        for deel in _genre_delen(g):
+            k = deel.lower()
+            if k not in tel:
+                tel[k] = [deel, 0]
+            tel[k][1] += int(n or 0)
+    genre_totaal = sum(v[1] for v in tel.values())
+    top_genres = [{"name": naam, "plays": n, "share": round(100 * n / genre_totaal) if genre_totaal else 0}
+                  for naam, n in sorted(tel.values(), key=lambda v: -v[1])[:5]]
+
+    # Tijdperk: uit welke jaren komt wat je luisterde (gewogen naar afspelen).
+    som = aantal = 0
+    decennia: dict[int, int] = {}
+    for y, n in db.execute(filt(
+        select(Track.year, func.count(PlayEvent.id))
+        .join(Track, Track.id == PlayEvent.track_id)
+        .where(Track.year.is_not(None), Track.year >= 1900, Track.year <= year)).group_by(Track.year)).all():
+        n = int(n or 0)
+        som += int(y) * n
+        aantal += n
+        decennia[int(y) // 10 * 10] = decennia.get(int(y) // 10 * 10, 0) + n
+    era = None
+    if aantal:
+        gem = round(som / aantal)
+        dec, dn = max(decennia.items(), key=lambda kv: kv[1])
+        # Muziekleeftijd: hoe oud je zou zijn als deze muziek uitkwam toen je 17 was.
+        era = {"averageYear": gem, "topDecade": dec, "decadeShare": round(100 * dn / aantal),
+               "musicAge": max(10, min(99, year - gem + 17))}
+
+    # Luisterdagen en de langste reeks dagen achter elkaar.
+    dag = func.strftime("%Y-%m-%d", PlayEvent.started_at, "unixepoch", "localtime")
+    dagen = sorted({d for (d,) in db.execute(filt(select(dag)).distinct()).all() if d})
+    reeks = langste = 0
+    vorige = None
+    for d in dagen:
+        nu = date.fromisoformat(d)
+        reeks = reeks + 1 if vorige and (nu - vorige).days == 1 else 1
+        langste = max(langste, reeks)
+        vorige = nu
+
+    # Nieuwe artiesten: voor het eerst gehoord in deze periode.
+    nieuw = 0
+    top_nieuw = None
+    if user_id is not None:
+        eerst = (select(PlayEvent.artist_name, func.min(PlayEvent.started_at).label("e"))
+                 .where(PlayEvent.user_id == user_id, PlayEvent.completed.is_(True),
+                        PlayEvent.artist_name != "")
+                 .group_by(PlayEvent.artist_name).subquery())
+        nieuwe = {a for (a,) in db.execute(select(eerst.c.artist_name)
+                                           .where(eerst.c.e >= start, eerst.c.e <= end)).all()}
+        nieuw = len(nieuwe)
+        if nieuwe:
+            r = db.execute(filt(select(PlayEvent.artist_name, func.count(PlayEvent.id))
+                                .where(PlayEvent.artist_name.in_(nieuwe)))
+                           .group_by(PlayEvent.artist_name)
+                           .order_by(func.count(PlayEvent.id).desc()).limit(1)).first()
+            if r:
+                top_nieuw = {"title": r[0], "plays": int(r[1] or 0)}
+
+    # Fan-rang bij je topartiest: "je hoort bij de top 3% luisteraars".
+    fan = None
+    if top_artist and user_id is not None:
+        per = [int(n or 0) for (_, n) in db.execute(filt(
+            select(PlayEvent.user_id, func.count(PlayEvent.id))
+            .where(PlayEvent.artist_name == top_artist["title"]), met_gebruiker=False)
+            .group_by(PlayEvent.user_id)).all()]
+        mijn = top_artist.get("plays", 0)
+        if len(per) >= 3:
+            rang = 1 + sum(1 for n in per if n > mijn)
+            fan = {"artist": top_artist["title"], "listeners": len(per),
+                   "topPercent": max(1, math.ceil(100 * rang / len(per)))}
+
+    # Luistertype: het opvallendste aan dit jaar.
+    artiest_aandeel = (100 * top_artist["plays"] / plays) if (top_artist and plays) else 0
+    kandidaten = []
+    if favourite_hour is not None and (favourite_hour >= 22 or favourite_hour <= 3):
+        kandidaten.append((3, "nightOwl"))
+    if favourite_hour is not None and 5 <= favourite_hour <= 8:
+        kandidaten.append((3, "earlyBird"))
+    if top_track_share >= 5:
+        kandidaten.append((2 + top_track_share / 10, "replayer"))
+    if artiest_aandeel >= 25:
+        kandidaten.append((2 + artiest_aandeel / 25, "loyalFan"))
+    if plays >= 50 and artists / plays >= 0.3:
+        kandidaten.append((2 + artists / plays, "explorer"))
+    if era and era["averageYear"] <= year - 25:
+        kandidaten.append((2.5, "timeTraveller"))
+    if langste >= 30:
+        kandidaten.append((2.2, "dailyListener"))
+    personality = max(kandidaten)[1] if kandidaten else "allRounder"
+
+    return {
+        "topGenres": top_genres,
+        "era": era,
+        "daysListened": len(dagen),
+        "longestStreak": langste,
+        "newArtists": nieuw,
+        "topNewArtist": top_nieuw,
+        "fanRank": fan,
+        "personality": personality,
+    }
 
 @router.get("/stats/wrapped")
 def wrapped(user: User = Depends(require_user), year: int | None = None,
@@ -449,8 +642,14 @@ def wrapped(user: User = Depends(require_user), year: int | None = None,
                                        [a["title"] for a in top_albums], album_key))
 
         top_share = round(100 * top_tracks[0]["plays"] / plays, 1) if (top_tracks and plays) else 0.0
+        fav_hour = int(hour_rows[0][0]) if hour_rows else None
+        extra = wrapped_extra(db, scoped, start, end, year=year, plays=int(plays or 0),
+                              artists=int(artists or 0),
+                              top_artist=top_artists[0] if top_artists else None,
+                              top_track_share=top_share, favourite_hour=fav_hour)
 
         return {
+            **extra,
             "year": year,
             "period": period,
             "plays": int(plays or 0),
@@ -471,6 +670,128 @@ def wrapped(user: User = Depends(require_user), year: int | None = None,
             "monthlyMs": [months[m] for m in range(1, 13)],
             "from": start,
             "to": end,
+        }
+    finally:
+        db.close()
+
+
+@router.get("/stats/mij")
+def mijn_statistieken(user: User = Depends(require_user), days: int = 30):
+    """Mijn luisteren, voor het persoonlijke statistiekenscherm in de app.
+
+    Altijd van wie het vraagt (ook voor een beheerder: het serveroverzicht is
+    /stats/summary). Zelfde bouwstenen als /stats/wrapped, maar voor een
+    willekeurige periode en met wat een scherm nodig heeft: hoezen bij de
+    toplijsten, een luisterklok per uur, per weekdag, per dag, en je reeks.
+    """
+    days = max(1, min(int(days or 30), 36500))
+    since = _since(days)
+    db = SessionLocal()
+    try:
+        def base():
+            return (select(PlayEvent)
+                    .where(PlayEvent.user_id == user.id, PlayEvent.started_at >= since,
+                           PlayEvent.completed.is_(True))
+                    .subquery())
+        b = base()
+        plays, ms, tracks, artists, albums = db.execute(select(
+            func.count(b.c.id), func.sum(b.c.listened_ms),
+            func.count(func.distinct(b.c.track_id)),
+            func.count(func.distinct(b.c.artist_name)),
+            func.count(func.distinct(b.c.album_title)),
+        )).one()
+
+        def top(col, limit):
+            rows = db.execute(
+                select(col, func.count(b.c.id), func.sum(b.c.listened_ms))
+                .group_by(col).order_by(func.count(b.c.id).desc()).limit(limit)
+            ).all()
+            return [{"title": v, "plays": int(n or 0), "listenedMs": int(m or 0)}
+                    for v, n, m in rows if v not in (None, "")]
+
+        def met_hoes(rows, model, name_col, key_fn):
+            namen = [r["title"] for r in rows]
+            hoes = {}
+            if namen:
+                for r in db.execute(select(model).where(name_col.in_(namen))).scalars().all():
+                    if getattr(r, "art_path", None) or getattr(r, "online_art_path", None):
+                        hoes.setdefault(getattr(r, name_col.key), (art_ref(key_fn(r.id)), key_fn(r.id)))
+            for r in rows:
+                h = hoes.get(r["title"])
+                r["thumb"] = h[0] if h else None
+                r["ratingKey"] = h[1] if h else None
+            return rows
+
+        top_artists = met_hoes(top(b.c.artist_name, 8), Artist, Artist.name, artist_key)
+        # Geen foto van de artiest: dan de hoes van een nummer van hem dat je hoorde.
+        for r in top_artists:
+            if not r["thumb"]:
+                tid = db.execute(select(b.c.track_id).where(b.c.artist_name == r["title"]).limit(1)).scalar()
+                if tid:
+                    r["thumb"] = art_ref(track_key(tid))
+        top_albums = met_hoes(top(b.c.album_title, 6), Album, Album.title, album_key)
+
+        top_tracks = []
+        for tid, n, m in db.execute(
+            select(b.c.track_id, func.count(b.c.id), func.sum(b.c.listened_ms))
+            .group_by(b.c.track_id).order_by(func.count(b.c.id).desc()).limit(10)
+        ).all():
+            t = db.get(Track, tid) if tid else None
+            if not t:
+                continue
+            top_tracks.append({
+                "title": t.title or "", "artist": t.orig_artist or t.artist_name or "",
+                "ratingKey": track_key(t.id), "thumb": art_ref(track_key(t.id)),
+                "plays": int(n or 0), "listenedMs": int(m or 0),
+            })
+
+        uur_col = func.strftime("%H", b.c.started_at, "unixepoch", "localtime")
+        per_uur = [0] * 24
+        for h, n in db.execute(select(uur_col, func.count(b.c.id)).group_by(uur_col)).all():
+            if h is not None:
+                per_uur[int(h)] = int(n or 0)
+        wd_col = func.strftime("%w", b.c.started_at, "unixepoch", "localtime")  # 0 = zondag
+        per_weekdag = [0] * 7
+        for w, n in db.execute(select(wd_col, func.count(b.c.id)).group_by(wd_col)).all():
+            if w is not None:
+                per_weekdag[int(w)] = int(n or 0)
+        dag_col = func.strftime("%Y-%m-%d", b.c.started_at, "unixepoch", "localtime")
+        per_dag = [{"day": d, "plays": int(n or 0), "listenedMs": int(m or 0)}
+                   for d, n, m in db.execute(
+                       select(dag_col, func.count(b.c.id), func.sum(b.c.listened_ms))
+                       .group_by(dag_col).order_by(dag_col)).all() if d]
+
+        # Reeks: hoeveel dagen op rij (tot en met vandaag of gisteren) je iets
+        # hebt geluisterd. Over al je luisteren, niet alleen deze periode.
+        from datetime import date, timedelta
+        alle_dagen = {d for (d,) in db.execute(
+            select(func.distinct(func.strftime("%Y-%m-%d", PlayEvent.started_at, "unixepoch", "localtime")))
+            .where(PlayEvent.user_id == user.id, PlayEvent.completed.is_(True),
+                   PlayEvent.started_at >= int(time.time()) - 400 * 86400)
+        ).all() if d}
+        dag = date.today()
+        if dag.isoformat() not in alle_dagen:
+            dag -= timedelta(days=1)
+        reeks = 0
+        while dag.isoformat() in alle_dagen:
+            reeks += 1
+            dag -= timedelta(days=1)
+
+        # Nieuw ontdekt: artiesten die je in deze periode voor het eerst hoorde.
+        eerder = select(PlayEvent.artist_name).where(
+            PlayEvent.user_id == user.id, PlayEvent.started_at < since).distinct()
+        nieuw = db.execute(
+            select(func.count(func.distinct(b.c.artist_name)))
+            .where(b.c.artist_name.not_in(eerder))
+        ).scalar() or 0
+
+        return {
+            "days": days,
+            "plays": int(plays or 0), "listenedMs": int(ms or 0),
+            "tracks": int(tracks or 0), "artists": int(artists or 0), "albums": int(albums or 0),
+            "topArtists": top_artists, "topTracks": top_tracks, "topAlbums": top_albums,
+            "perHour": per_uur, "perWeekday": per_weekdag, "perDay": per_dag,
+            "streak": reeks, "newArtists": int(nieuw),
         }
     finally:
         db.close()
@@ -546,6 +867,9 @@ def wrapped_playlist(user: User = Depends(require_user), year: int | None = None
     still gets their own top tracks here, because writing another person's
     taste into your playlists is not something a stats view should do.
     """
+    # Een onmogelijk jaar (0, 99999) gaf een 500.
+    if year is not None and not (2000 <= int(year) <= 2100):
+        raise HTTPException(status_code=400, detail="Ongeldig jaar")
     from datetime import datetime, timezone
     from ..ids import playlist_key
     from ..models import Playlist, PlaylistItem

@@ -16,7 +16,7 @@ from sqlalchemy import select, delete, func
 
 from .. import config
 from ..db import SessionLocal
-from ..models import (Library, LibraryFolder, Artist, Album, Track,
+from ..models import (Movie, Show, UserMovieList, UserMovieState, UserShowList, Library, LibraryFolder, Artist, Album, Track,
                       UserLibraryAccess, User, PlaylistItem, LikedTrack)
 from ..deps import require_admin, require_user, accessible_library_ids
 from ..scanner import scan_library, scan_state
@@ -53,13 +53,21 @@ def _library_dict(db, lib: Library) -> dict:
 
 
 # ── admin: available folders to build libraries from ─────────────────────────
+def _roots(kind: str) -> list[dict]:
+    return config.available_video_roots() if kind == "movies" else config.available_music_roots()
+
+
+def _allowed(path: str, kind: str) -> bool:
+    return config.video_path_is_allowed(path) if kind == "movies" else config.path_is_allowed(path)
+
+
 @router.get("/libraries/available-folders")
-def available_folders(_: User = Depends(require_admin)):
-    return {"roots": config.available_music_roots()}
+def available_folders(kind: str = "music", _: User = Depends(require_admin)):
+    return {"roots": _roots(kind)}
 
 
 @router.get("/libraries/browse")
-def browse_folders(path: str = "", _: User = Depends(require_admin)):
+def browse_folders(path: str = "", kind: str = "music", _: User = Depends(require_admin)):
     """Plex-style folder browser: list subdirectories so the admin can click
     through and pick library folders. SANDBOXED to MUSIC_DIR via path_is_allowed
     — a path outside the read-only music mounts is refused, so this can never
@@ -67,15 +75,15 @@ def browse_folders(path: str = "", _: User = Depends(require_admin)):
     from pathlib import Path
     if not path:
         # Top level = the configured roots (MUSIC_DIR + immediate children).
-        roots = config.available_music_roots()
+        roots = _roots(kind)
         for r in roots:
             try:
                 r["hasChildren"] = next((g for g in Path(r["path"]).iterdir() if g.is_dir()), None) is not None
             except OSError:
                 r["hasChildren"] = False
         return {"path": "", "parent": None, "entries": roots}
-    if not config.path_is_allowed(path):
-        raise HTTPException(403, "Path is outside the allowed music folders")
+    if not _allowed(path, kind):
+        raise HTTPException(403, "Path is outside the allowed folders")
     p = Path(path).resolve()
     if not p.is_dir():
         raise HTTPException(404, "Not a directory")
@@ -91,7 +99,7 @@ def browse_folders(path: str = "", _: User = Depends(require_admin)):
             entries.append({"name": child.name, "path": str(child), "hasChildren": has_children})
     except OSError as e:
         raise HTTPException(500, f"Cannot read directory: {e}")
-    base = config.MUSIC_DIR.resolve()
+    base = (config.VIDEO_DIR if kind == "movies" else config.MUSIC_DIR).resolve()
     parent = None if p == base else str(p.parent)
     return {"path": str(p), "parent": parent, "entries": entries}
 
@@ -176,13 +184,14 @@ def create_library(body: CreateLibraryBody, _: User = Depends(require_admin)):
     folders = [f for f in (body.folders or []) if f.strip()]
     if not body.name.strip() or not folders:
         raise HTTPException(status_code=400, detail="Namme en op syn minst ien map fereaske")
+    kind = body.kind if body.kind in ("music", "movies") else "music"
     for f in folders:
-        if not config.path_is_allowed(f):
+        if not _allowed(f, kind):
             raise HTTPException(status_code=400,
                                 detail=f"Map {f} falt bûten de muzykmap (net tastien)")
     db = SessionLocal()
     try:
-        lib = Library(name=body.name.strip(), kind=body.kind or "music",
+        lib = Library(name=body.name.strip(), kind=kind,
                       created_at=int(time.time()))
         db.add(lib)
         db.flush()
@@ -264,6 +273,13 @@ def delete_library(library_id: int, _: User = Depends(require_admin)):
         db.execute(delete(PlaylistItem).where(PlaylistItem.track_id.in_(tids)))
         db.execute(delete(LikedTrack).where(LikedTrack.track_id.in_(tids)))
         db.execute(delete(Track).where(Track.library_id == library_id))
+        mids = select(Movie.id).where(Movie.library_id == library_id)
+        db.execute(delete(UserMovieState).where(UserMovieState.movie_id.in_(mids)))
+        db.execute(delete(UserMovieList).where(UserMovieList.movie_id.in_(mids)))
+        db.execute(delete(Movie).where(Movie.library_id == library_id))
+        sids = select(Show.id).where(Show.library_id == library_id)
+        db.execute(delete(UserShowList).where(UserShowList.show_id.in_(sids)))
+        db.execute(delete(Show).where(Show.library_id == library_id))
         db.execute(delete(Album).where(Album.library_id == library_id))
         db.execute(delete(Artist).where(Artist.library_id == library_id))
         db.execute(delete(LibraryFolder).where(LibraryFolder.library_id == library_id))

@@ -47,6 +47,14 @@ def wis_gebruiker(db, user: User) -> None:
                   SubsonicKey, SubsonicStar, ZangScore):
         db.execute(delete(model).where(model.user_id == uid))
 
+    # Films: kijkprofielen, en alles onder hun kijker-sleutel (-profiel.id;
+    # het hoofdprofiel gebruikt uid). Zie models.FilmProfiel.
+    from .models import FilmProfiel, UserMovieList as _UML, UserMovieState as _UMS, UserShowList as _USL
+    pids = [i for (i,) in db.execute(select(FilmProfiel.id).where(FilmProfiel.user_id == uid)).all()]
+    for model in (_UMS, _UML, _USL):
+        db.execute(delete(model).where(model.user_id.in_([uid] + [-i for i in pids])))
+    db.execute(delete(FilmProfiel).where(FilmProfiel.user_id == uid))
+
     db.execute(update(PlaylistItem).where(PlaylistItem.added_by == uid).values(added_by=None))
     db.execute(update(BeheerLog).where(BeheerLog.user_id == uid).values(user_id=0))
 

@@ -117,6 +117,10 @@ def track_dict(t: Track, playlist_item_id: int | None = None, state=None) -> dic
         "container": t.container,
         "audioCodec": t.codec,
         "audioChannels": t.channels,
+        # Voor het Lossless/Hi-Res-label in de speler. Plex zet dit per stream;
+        # wij hebben één audiospoor, dus het staat gewoon bij de media.
+        "bitDepth": t.bits or None,
+        "samplingRate": t.samplerate or None,
         "Part": [{
             "id": t.id,
             "key": part_key,

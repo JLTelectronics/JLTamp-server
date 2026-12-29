@@ -13,7 +13,7 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Depends
+from fastapi import FastAPI, Depends, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
@@ -37,6 +37,7 @@ from .routers import subsonic
 from .routers import noten
 from .routers import band
 from .routers import dj
+from .routers import films as films_router
 from .instellingen import servernaam as _servernaam
 from .routers import beheer as beheer_router
 
@@ -44,7 +45,7 @@ logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("jltamp")
 
-VERSION = "0.4.4"
+VERSION = "0.5.0"
 
 
 @asynccontextmanager
@@ -66,6 +67,7 @@ async def lifespan(_app: FastAPI):
     except Exception as e:      # nooit het opstarten tegenhouden
         log.warning("[opruimen] overgeslagen: %s", e)
     backup.start()
+    films_router.opruimen_bij_start()
     # JLTamp Radio: de wachter kijkt naar de schakelaar en start de zender als
     # die aan staat — ook na een herstart. Staat hij uit, dan doet dit niets.
     from .radio import zender as radio_zender
@@ -75,6 +77,7 @@ async def lifespan(_app: FastAPI):
     log.info("  name        : %s", config.SERVER_NAME)
     log.info("  server id   : %s", config.SERVER_ID)
     log.info("  music dir   : %s (read-only)", config.MUSIC_DIR)
+    log.info("  video dir   : %s (read-only)", config.VIDEO_DIR)
     log.info("  data dir    : %s", config.DATA_DIR)
     log.info("  admin       : %s", config.ADMIN_EMAIL)
     log.info("  registration: %s", "open" if config.OPEN_REGISTRATION else "invite-only")
@@ -82,6 +85,7 @@ async def lifespan(_app: FastAPI):
     log.info("═" * 60)
     yield
     radio_zender.stop_wachter()
+    films_router._stop_sessies(lambda s: True)
     # Shutdown: one last consistent snapshot so a clean restart/redeploy always
     # leaves the freshest possible backup copy.
     backup.make_snapshot()
@@ -122,6 +126,7 @@ for r in (auth.router, media.router, stream.router, artwork.router,
           noten.router,
           band.router,
           dj.router,
+          films_router.router,
           artistinfo.router, popular.router, charts.router, diag.router, appversion.router, karaoke.router,
           melodie_router.router,
           oefen_router.router,
@@ -308,9 +313,24 @@ if WEB_DIR.is_dir() and _INDEX.exists():
         if d.is_dir():
             app.mount(f"/{sub}", StaticFiles(directory=d), name=sub)
 
-    @app.get("/")
+    # Ook HEAD: de web-app (NetInfo) klopt met HEAD / aan om te zien of er
+    # internet is. Een 405 daarop telde als "offline" en liet hem blijven
+    # kloppen, een paar keer per seconde per open tabblad.
+    @app.api_route("/", methods=["GET", "HEAD"])
     def _root_index():
         return FileResponse(_INDEX, headers=_INDEX_HEADERS)
+
+    @app.middleware("http")
+    async def _films_pagina(request: Request, call_next):
+        """/films is zowel een API-pad als een pagina van de web-app. Wie hem
+        in de browser opent of herlaadt vraagt om HTML en krijgt de app; de
+        app zelf vraagt JSON, en speler, posters en ondertitels vragen geen
+        HTML — die gaan gewoon door naar de API."""
+        pad = request.url.path
+        if (request.method == "GET" and (pad == "/films" or pad.startswith("/films/"))
+                and "text/html" in request.headers.get("accept", "")):
+            return FileResponse(_INDEX, headers=_INDEX_HEADERS)
+        return await call_next(request)
 
     @app.get("/{full_path:path}")
     def _spa(full_path: str):

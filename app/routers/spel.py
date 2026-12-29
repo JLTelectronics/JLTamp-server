@@ -16,6 +16,11 @@ Gebouwd naar het voorbeeld van de feestmodus (feest.py), met dezelfde regels:
 - **Alleen in het geheugen.** Na een herstart van de server is het spel weg.
 - Dezelfde schakelaar als het feest (`feest`): staat die uit, dan geen spel.
 
+**Raad het jaar** (`soort="jaar"`) gaat net zo, maar zonder keuzes: elke
+speler schuift naar een jaartal tussen `van` en `tot`, en het antwoord is
+voor de gastheer het goede jaar. Hoe dichter erbij, hoe meer punten (zie
+`jaar_punten`); de snelheid telt hier niet.
+
 De gastheer stuurt per ronde de keuzes (titel en artiest; welke goed is
 houdt hij voor zich tot het onthullen), en zegt daarna welke het was. Pas dan
 rekent de server de punten uit: zo kan een speler het goede antwoord niet uit
@@ -86,7 +91,8 @@ class Spel:
     naam: str
     gestart: float
     verloopt: float
-    # Welk spel: 'quiz' (raad het nummer), 'zing' (zing verder), 'artiest'.
+    # Welk spel: 'quiz' (raad het nummer), 'zing' (zing verder), 'artiest',
+    # 'jaar' (raad het jaar: geen keuzes, een jaartal).
     soort: str = "quiz"
     gestopt: float = 0.0
     spelers: dict[str, Speler] = field(default_factory=dict)
@@ -98,6 +104,9 @@ class Spel:
     begin: float = 0.0
     duur: float = 30.0
     goed: int = -1
+    # Raad het jaar: het bereik van de tijdlijn deze ronde.
+    van: int = 0
+    tot: int = 0
     antwoorden: dict[str, Antwoord] = field(default_factory=dict)
     # Wat elke speler in de laatste ronde verdiende (geheim → punten).
     verdiend: dict[str, int] = field(default_factory=dict)
@@ -180,6 +189,18 @@ def _peil(s: Spel) -> None:
             _meld(s, "terug", p)
 
 
+SOORTEN = ("quiz", "zing", "artiest", "jaar")
+JAAR_MIN, JAAR_MAX = 1900, 2100
+
+
+def jaar_punten(verschil: int, reeks: int) -> int:
+    """Raad het jaar: precies goed 250, daarna 16 minder per jaar ernaast, tot
+    niets bij tien jaar. Wie al een paar keer dichtbij zat (reeks) krijgt tot
+    40% erbij — zelfde regels als alleen spelen (app/jaar.tsx)."""
+    basis = 250 if verschil == 0 else max(0, round(160 - verschil * 16))
+    return round(basis * (1 + min(reeks, 4) * 0.1))
+
+
 def _spelers_lijst(s: Spel) -> list[dict]:
     nu = time.time()
     return [{"bijnaam": p.bijnaam, "foto": p.foto, "punten": p.punten,
@@ -190,9 +211,17 @@ def _spelers_lijst(s: Spel) -> list[dict]:
 
 def _ranglijst(s: Spel) -> list[dict]:
     rij = sorted(s.spelers.values(), key=lambda p: (-p.punten, p.sinds))
-    return [{"bijnaam": p.bijnaam, "punten": p.punten, "reeks": p.reeks, "foto": p.foto,
-             "erbij": s.verdiend.get(p.geheim, 0) if s.fase in ("uitslag", "einde") else 0}
-            for p in rij]
+    open_ = s.fase in ("uitslag", "einde")
+    uit = []
+    for p in rij:
+        r = {"bijnaam": p.bijnaam, "punten": p.punten, "reeks": p.reeks, "foto": p.foto,
+             "erbij": s.verdiend.get(p.geheim, 0) if open_ else 0}
+        # Raad het jaar: na het onthullen mag iedereen zien wat de ander gokte.
+        if s.soort == "jaar" and s.fase == "uitslag":
+            a = s.antwoorden.get(p.geheim)
+            r["gok"] = a.keuze if a else None
+        uit.append(r)
+    return uit
 
 
 def _over(s: Spel) -> float:
@@ -225,8 +254,11 @@ class RondeOptie(BaseModel):
 class RondeBody(BaseModel):
     ronde: int
     rondes: int = 0
-    opties: list[RondeOptie]
+    opties: list[RondeOptie] = []
     duur: float = 30.0
+    # Raad het jaar: het bereik van de tijdlijn.
+    van: int = 0
+    tot: int = 0
 
 
 class LidBody(BaseModel):
@@ -239,6 +271,9 @@ class StartBody(BaseModel):
 
 class OnthulBody(BaseModel):
     goed: int
+    # Raad het jaar: welk nummer het was, voor de schermen van de spelers.
+    titel: str = ""
+    artiest: str = ""
 
 
 @router.post("/spel/start")
@@ -255,7 +290,7 @@ def start(request: Request, body: StartBody | None = None, user: User = Depends(
         soort = (body.soort if body else "quiz")
         s = Spel(token=secrets.token_urlsafe(9), host_user_id=user.id,
                  naam=naam, gestart=nu, verloopt=nu + SPEL_DUUR,
-                 soort=soort if soort in ("quiz", "zing", "artiest") else "quiz")
+                 soort=soort if soort in SOORTEN else "quiz")
         SPELLEN[s.token] = s
         return _host_stand(s, request)
 
@@ -281,7 +316,15 @@ def ronde(body: RondeBody, request: Request, user: User = Depends(require_user))
             raise HTTPException(404, "Geen spel")
         opties = [{"titel": _schoon(o.titel, 80), "artiest": _schoon(o.artiest, 60)}
                   for o in body.opties[:MAX_OPTIES]]
-        if len(opties) < 2:
+        if s.soort == "jaar":
+            van = max(JAAR_MIN, min(JAAR_MAX, int(body.van or 0)))
+            tot = max(JAAR_MIN, min(JAAR_MAX, int(body.tot or 0)))
+            if tot <= van:
+                raise HTTPException(400, "Geen bereik")
+            s.van, s.tot = van, tot
+            # Hooguit één regel (op makkelijk: titel en artiest in beeld).
+            opties = opties[:1]
+        elif len(opties) < 2:
             raise HTTPException(400, "Te weinig keuzes")
         s.fase = "ronde"
         s.ronde = int(body.ronde)
@@ -306,6 +349,21 @@ def onthul(body: OnthulBody, request: Request, user: User = Depends(require_user
             return _host_stand(s, request)
         s.goed = int(body.goed)
         s.verdiend = {}
+        if s.soort == "jaar":
+            if body.titel:
+                s.opties = [{"titel": _schoon(body.titel, 80), "artiest": _schoon(body.artiest, 60)}]
+            for geheim, p in s.spelers.items():
+                a = s.antwoorden.get(geheim)
+                if a is None:
+                    p.reeks = 0
+                    continue
+                verschil = abs(a.keuze - s.goed)
+                pt = jaar_punten(verschil, p.reeks)
+                p.reeks = p.reeks + 1 if verschil <= 2 else 0
+                p.punten += pt
+                s.verdiend[geheim] = pt
+            s.fase = "uitslag"
+            return _host_stand(s, request)
         for geheim, p in s.spelers.items():
             a = s.antwoorden.get(geheim)
             if a and a.keuze == s.goed:
@@ -369,6 +427,8 @@ def _speler_stand(s: Spel, p: Speler | None) -> dict:
         "over": round(_over(s), 1),
         "duur": s.duur,
         "opties": s.opties if s.fase in ("ronde", "uitslag") else [],
+        "van": s.van,
+        "tot": s.tot,
         "gekozen": a.keuze if a else None,
         "goed": s.goed if s.fase in ("uitslag", "einde") else None,
         "ranglijst": _ranglijst(s)[:10] if s.fase in ("uitslag", "einde", "wacht") else [],
@@ -487,10 +547,21 @@ def antwoord(token: str, body: AntwoordBody, request: Request,
             raise HTTPException(409, "Deze ronde is voorbij")
         if p.geheim in s.antwoorden:
             raise HTTPException(409, "Je hebt al gekozen")
-        if not 0 <= body.keuze < len(s.opties):
+        if s.soort == "jaar":
+            # De keuze is hier een jaartal.
+            if not s.van <= body.keuze <= s.tot:
+                raise HTTPException(400, "Onbekend jaar")
+        elif not 0 <= body.keuze < len(s.opties):
             raise HTTPException(400, "Onbekende keuze")
         na = time.time() - s.begin
         if na > s.duur + 1:
             raise HTTPException(409, "Te laat")
         s.antwoorden[p.geheim] = Antwoord(keuze=body.keuze, na=na)
         return _speler_stand(s, p)
+
+
+# Muziekbingo samen (routers/bingo.py) hangt aan deze router: dan hoeft
+# main.py niet te veranderen.
+from .bingo import router as _bingo_router  # noqa: E402
+
+router.include_router(_bingo_router)

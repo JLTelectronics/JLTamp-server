@@ -207,12 +207,12 @@ def _live_sessions() -> list[dict]:
     now = time.time()
     for key, s in list(_SESSIONS.items()):
         if now - s["updated_at"] > SESSION_TTL:
-            del _SESSIONS[key]
+            _SESSIONS.pop(key, None)   # twee verzoeken tegelijk: geen KeyError
     # Een client die uren geleden voor het laatst bewoog hoeven we niet meer te
     # onthouden; komt hij terug, dan telt hij gewoon weer als nieuw.
     for key, (_pos, seen) in list(_LAST_MOVE.items()):
         if now - seen > 3600 and key not in _SESSIONS:
-            del _LAST_MOVE[key]
+            _LAST_MOVE.pop(key, None)
     return list(_SESSIONS.values())
 
 
@@ -247,6 +247,7 @@ def timeline(
     time_ms: int = Query(0, alias="time"),
     duration: int = 0,
     session: str | None = None,
+    prive: int = 0,
 ):
     """Playback heartbeat. Records the resume offset, stamps last-played, counts
     the play once the listener crosses PLAY_THRESHOLD, and keeps the live session
@@ -270,6 +271,18 @@ def timeline(
 
         # Monotonic progress within one playthrough: count exactly when we cross
         # the threshold. Replaying the track rewinds the offset, re-arming it.
+        # Privé luisteren (de app zet prive=1): de hervatplek wel onthouden,
+        # maar niets meetellen — geen telling, geen geschiedenis, en niet in
+        # "wie luistert er". Een sessie die er nog stond gaat meteen weg.
+        if prive:
+            st.view_offset_ms = max(0, int(time_ms))
+            sk = (user.id, session or "default")
+            _OPEN_EVENTS.pop(sk, None)
+            _SESSIONS.pop(sk, None)
+            _LAST_MOVE.pop(sk, None)
+            db.commit()
+            return {"MediaContainer": {"size": 0}}
+
         if threshold and st.view_offset_ms < threshold <= time_ms:
             st.play_count += 1
 
@@ -283,7 +296,8 @@ def timeline(
                   or request.headers.get("X-Plex-Platform")
                   or request.headers.get("X-Plex-Product") or "")
         _touch_session(user, session or "", tid, state, max(0, int(time_ms)), device)
-        _log_play(db, user, track, session or "", state, max(0, int(time_ms)), total, device)
+        # Niet verder dan het nummer lang is: anders kon een client de luistertijd opblazen.
+        _log_play(db, user, track, session or "", state, max(0, min(int(time_ms), total or int(time_ms))), total, device)
         db.commit()
         return {"MediaContainer": {"size": 0}}
     finally:
@@ -430,6 +444,7 @@ ONDECK_MAX_FRACTION = 0.95
 
 
 def _on_deck_rows(db, user: User, limit: int):
+    limit = max(1, min(int(limit or 20), 200))
     allowed = accessible_library_ids(db, user)
     stmt = (
         select(Track, UserTrackState)
@@ -605,6 +620,7 @@ def unscrobble(user: User = Depends(require_user), key: str | None = None,
 
 
 def _history_rows(db, user: User, order, limit: int, type: int):
+    limit = max(1, min(int(limit or 30), 500))
     """Tracks (type 10) or albums (type 9) from the user's history, restricted to
     the libraries they may see.
 

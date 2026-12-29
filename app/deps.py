@@ -35,6 +35,28 @@ def create_session(db, user: User, label: str = "") -> str:
 # leaked (e.g. into a proxy log via the query-string form) stops working once
 # nobody has used it for six months.
 TOKEN_IDLE_TTL = 180 * 86400
+_TTL_CACHE = {"t": 0.0, "v": TOKEN_IDLE_TTL}
+
+
+def _idle_ttl() -> int:
+    """Na zoveel seconden zonder gebruik is een login verlopen. In te stellen in
+    Beheer → Server ("afmelden-na-dagen"); een minuut onthouden, zodat niet elk
+    verzoek de database hoeft te vragen."""
+    nu = time.time()
+    if nu - _TTL_CACHE["t"] > 60:
+        _TTL_CACHE["t"] = nu
+        try:
+            from .models import Meta
+            db = SessionLocal()
+            try:
+                rij = db.get(Meta, "afmelden_na_dagen")
+                dagen = int(rij.value) if rij and rij.value else 180
+            finally:
+                db.close()
+            _TTL_CACHE["v"] = max(7, min(365, dagen)) * 86400
+        except Exception:
+            pass
+    return int(_TTL_CACHE["v"])
 
 
 def _user_for_token(token: str | None) -> User | None:
@@ -46,7 +68,7 @@ def _user_for_token(token: str | None) -> User | None:
         if not sess:
             return None
         now = int(time.time())
-        if sess.last_seen_at and now - sess.last_seen_at > TOKEN_IDLE_TTL:
+        if sess.last_seen_at and now - sess.last_seen_at > _idle_ttl():
             # Idle too long — burn it so a stale leaked token cannot be replayed.
             try:
                 db.delete(sess)
@@ -80,6 +102,16 @@ def require_user(request: Request) -> User:
     user = _user_for_token(token_from_request(request))
     if not user:
         raise HTTPException(status_code=401, detail="Invalid or missing X-Plex-Token")
+    # De bieb-knop in de app (bv. "High-Res FLAC"): stuurt de app deze kop
+    # mee, dan ziet dit verzoek alleen die bibliotheek — zie
+    # accessible_library_ids. Alleen lijsten en zoeken; de app stuurt hem niet
+    # bij het afspelen zelf, zodat een nummer dat al in de wachtrij staat
+    # gewoon blijft spelen.
+    kop = request.headers.get("x-jltamp-bieb") or ""
+    # Alleen bij opvragen (GET), en niet bij de tijdlijn/scrobble (/:/…): wat
+    # speelt moet blijven tellen, ook als het uit de andere bieb komt.
+    if kop.isdigit() and request.method == "GET" and not request.url.path.startswith("/:/"):
+        user._bieb = int(kop)  # type: ignore[attr-defined]  (alleen voor dit verzoek)
     return user
 
 
@@ -97,13 +129,21 @@ def require_token(request: Request) -> None:
 
 # ── access helpers ───────────────────────────────────────────────────────────
 def accessible_library_ids(db, user: User) -> list[int] | None:
-    """Library ids a user may see. None = all (admin)."""
+    """Library ids a user may see. None = all (admin).
+
+    Koos de app één bibliotheek (kop X-JLTamp-Bieb, zie require_user), dan
+    alleen die — mits je er bij mag; anders blijft het wat je mag zien."""
     if user.is_admin:
-        return None
-    rows = db.execute(
-        UserLibraryAccess.__table__.select().where(UserLibraryAccess.user_id == user.id)
-    ).all()
-    return [r.library_id for r in rows]
+        toegang = None
+    else:
+        rows = db.execute(
+            UserLibraryAccess.__table__.select().where(UserLibraryAccess.user_id == user.id)
+        ).all()
+        toegang = [r.library_id for r in rows]
+    bieb = getattr(user, "_bieb", None)
+    if bieb and (toegang is None or bieb in toegang):
+        return [bieb]
+    return toegang
 
 
 # ── admin seeding ────────────────────────────────────────────────────────────

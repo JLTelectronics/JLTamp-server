@@ -45,8 +45,13 @@ class Programma:
     # Hoe zwaar de bekende nummers (Top 40, hartjes, veel gedraaid) wegen
     # tegenover ontdekken. 1 = zoals de gewone mix; hoger = meer hits.
     hits: float = 1.0
+    # Alleen deze nummers (op id), bv. de Kerstradio: daar zegt het genre niets
+    # en de titel alles. Leeg = geen beperking op id.
+    ids: frozenset[int] = frozenset()
 
-    def past(self, jaar: int | None, genre: str) -> bool:
+    def past(self, jaar: int | None, genre: str, id_: int | None = None) -> bool:
+        if self.ids:
+            return id_ in self.ids
         if self.jaren:
             if not jaar or not (self.jaren[0] <= jaar <= self.jaren[1]):
                 return False
@@ -59,7 +64,7 @@ class Programma:
 
     @property
     def heeft_filter(self) -> bool:
-        return bool(self.jaren or self.genres or self.geen_genres)
+        return bool(self.jaren or self.genres or self.geen_genres or self.ids)
 
 
 # ── De bouwstenen ────────────────────────────────────────────────────────────
@@ -209,3 +214,39 @@ def komende(ts: float, uren: float, week: dict[int, list[tuple[int, Programma]]]
 def voor_app(blok: Blok) -> dict:
     return {"naam": blok.programma.naam, "sfeer": blok.programma.sfeer,
             "start": blok.start, "eind": blok.eind}
+
+
+# ── Kerstradio ───────────────────────────────────────────────────────────────
+#
+# Een knop in Beheer → Radio (schakelaar `radio-kerst`), net als de Kerst-tegel
+# op het beginscherm: één keer aanzetten en de zender draait elk jaar van 1 tot
+# en met 26 december de hele dag kerstmuziek. Daarbuiten doet de knop niets.
+# Welke nummers kerst zijn, gaat op titel en album (kerst_ids), zoals de
+# kerstlijst op het beginscherm (charts.KERSTWOORDEN).
+
+KERST_VAN, KERST_TOT = 1, 26        # december, beide dagen erbij
+KERST_NAAM = "Kerstradio"
+KERST_SFEER = "de hele dag kerstmuziek"
+# Sinterklaas is geen kerst, en "advent" of "noel" in een titel is te vaak iets anders.
+KERST_WOORDEN = ("kerst", "christmas", "xmas", "jingle bell", "santa claus", "silent night",
+                 "stille nacht", "winter wonderland", "feliz navidad", "mistletoe", "sleigh ride",
+                 "let it snow", "rudolph", "white christmas", "o holy night", "deck the hall",
+                 "joy to the world", "little drummer boy", "frosty the snowman", "o tannenbaum",
+                 "last christmas", "jul ")
+
+
+def kerst_periode(ts: float) -> bool:
+    lt = time.localtime(ts)
+    return lt.tm_mon == 12 and KERST_VAN <= lt.tm_mday <= KERST_TOT
+
+
+def kerst_programma(ids) -> Programma:
+    return Programma(KERST_NAAM, KERST_SFEER, hits=1.5, ids=frozenset(ids))
+
+
+def kerst_blok(ts: float, p: Programma) -> Blok:
+    """De hele dag één blok."""
+    lt = time.localtime(ts)
+    middernacht = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    morgen = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, 0, 0, 0, 0, 0, -1))
+    return Blok(p, middernacht, morgen)

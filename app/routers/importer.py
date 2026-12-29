@@ -116,10 +116,25 @@ def _fetch_spotify(url: str) -> tuple[str, list[dict]]:
 
 # ── endpoint ─────────────────────────────────────────────────────────────────
 def _detect(url: str) -> str:
-    u = (url or "").lower()
-    if "spotify.com" in u or u.startswith("spotify:"):
+    """Welke dienst — op de ECHTE hostnaam, niet "staat het woord erin".
+    Een losse controle op "het woord staat erin" laat anders ook een intern
+    adres door."""
+    u = (url or "").strip().lower()
+    if u.startswith("spotify:"):
         return "spotify"
-    if "deezer.com" in u:
+    from urllib.parse import urlparse
+    try:
+        p = urlparse(u if "://" in u else "https://" + u)
+    except Exception:
+        return ""
+    host = (p.hostname or "").rstrip(".")
+    if p.scheme not in ("http", "https"):
+        return ""
+    def is_(dom: str) -> bool:
+        return host == dom or host.endswith("." + dom)
+    if is_("spotify.com"):
+        return "spotify"
+    if is_("deezer.com") or is_("deezer.page.link"):
         return "deezer"
     return ""
 

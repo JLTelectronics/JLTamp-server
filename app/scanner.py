@@ -463,6 +463,16 @@ def _iter_audio_dirs(root: Path):
 def scan_library(library_id: int, full: bool = False, keep_new: bool = False) -> dict:
     if _scan_state["scanning"]:
         return scan_state()
+    # Filmbibliotheken hebben hun eigen scanner (video_scanner.py).
+    _db = SessionLocal()
+    try:
+        _lib = _db.get(Library, library_id)
+        _kind = _lib.kind if _lib else ""
+    finally:
+        _db.close()
+    if _kind == "movies":
+        from .video_scanner import scan_movies
+        return scan_movies(library_id, full=full)
     # Standalone scan: start the new-item feed fresh. scan_all() passes
     # keep_new=True so the feed accumulates across all libraries in one run.
     if not keep_new:

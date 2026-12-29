@@ -593,6 +593,10 @@ async def presence_ws(websocket: WebSocket):
     await websocket.accept()
 
     net = PresenceManager.net_of(_presence_client_ip(websocket))
+    # een beoordelaar in een eigen, lege kring — geen
+    # namen en foto's van huisgenoten, en zij zien zijn toestel niet.
+    if bool(getattr(user, "is_review", False)):
+        net = f"review-{user.id}"
     name = (
         getattr(user, "display_name", None)
         or getattr(user, "username", None)

@@ -11,6 +11,7 @@
     GET /radio/status      staat hij aan, draait hij, hoeveel luisteraars.
 
 Aan/uit gaat met de serverschakelaar `radio` (POST /admin/server/schakelaar).
+De Kerstradio (1–26 december alleen kerstmuziek) met de schakelaar `radio-kerst`.
 """
 from __future__ import annotations
 
@@ -210,9 +211,9 @@ def nu(user: User = Depends(require_user)):
                 "nu": None, "straks": None, "laatste": [], "break": None}
     from ..radio import programma
     nu_ts = time.time()
-    blok = programma.blok_op(nu_ts, z._week)
-    daarna = programma.blok_op(blok.eind + 1, z._week)
-    met_programma = z.instellingen()["programmering"]
+    blok = z.blok(nu_ts)
+    daarna = z.blok(blok.eind + 1)
+    met_programma = z.met_programma(nu_ts)
     return {
         "aan": aan,
         "draait": z.draait(),
@@ -364,16 +365,16 @@ def programma_vandaag(user: User = Depends(require_user)):
     """Het programma van vandaag, blok voor blok (voor de app)."""
     from ..radio import programma
     z = radio.huidige()
-    if _review(user) or (z is not None and not z.instellingen()["programmering"]):
+    nu_ts = time.time()
+    if _review(user) or (z is not None and not z.met_programma(nu_ts)):
         return {"blokken": []}
     week = z._week if z is not None else programma.STANDAARD_WEEK
-    nu_ts = time.time()
     blokken = []
     lt = time.localtime(nu_ts)
     middernacht = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
     t = middernacht
     while t < middernacht + 86400 - 1:
-        b = programma.blok_op(t + 1, week)
+        b = z.blok(t + 1) if z is not None else programma.blok_op(t + 1, week)
         blokken.append({**programma.voor_app(b), "nu": b.start <= nu_ts < b.eind})
         t = b.eind
     return {"blokken": blokken}

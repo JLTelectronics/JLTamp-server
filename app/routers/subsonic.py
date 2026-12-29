@@ -243,7 +243,7 @@ def _inloggen(db, p: Params) -> User:
             raise SubsonicFout(43, "Multiple conflicting authentication mechanisms provided")
         k = db.execute(select(SubsonicKey).where(SubsonicKey.secret == api_key)).scalars().first()
         u = db.get(User, k.user_id) if k else None
-        if not u or not u.is_active:
+        if not u or not u.is_active or bool(getattr(u, "is_review", False)):
             raise SubsonicFout(44, "Invalid API key")
         _markeer_gebruik(db, k)
         return u
@@ -255,7 +255,7 @@ def _inloggen(db, p: Params) -> User:
     t, s, pw = p.get("t"), p.get("s"), p.get("p")
     if not (t and s) and not pw:
         raise _ontbreekt("p")
-    if not u or not u.is_active:
+    if not u or not u.is_active or bool(getattr(u, "is_review", False)):
         raise SubsonicFout(40, "Wrong username or password")
     k = _sleutel_van(db, u.id)
 
@@ -275,7 +275,17 @@ def _inloggen(db, p: Params) -> User:
         bewaard = _onthouden.get(sleutel)
         if bewaard and bewaard[1] > time.time():
             return u
-    if verify_password(pw, u.password_hash):
+    # Zelfde rem als /auth/login: anders kon je via /rest/ping eindeloos raden.
+    from .auth import _check_not_locked, _record_failure
+    _rem = {f"subsonic:{u.id}": 10}
+    try:
+        _check_not_locked(_rem)
+    except Exception:
+        raise SubsonicFout(40, "Too many failed attempts, try again later")
+    if not verify_password(pw, u.password_hash):
+        _record_failure(_rem)
+        raise SubsonicFout(40, "Wrong username or password")
+    if True:
         with _onthouden_slot:
             for oud in [x for x, (_, tot) in _onthouden.items() if tot < time.time()]:
                 _onthouden.pop(oud, None)
@@ -530,7 +540,7 @@ def _uitbreidingen(c: Ctx):
 
 @methode("getMusicFolders")
 def _mappen(c: Ctx):
-    q = select(Library).order_by(Library.name)
+    q = select(Library).where(Library.kind != "movies").order_by(Library.name)
     if c.allowed is not None:
         q = q.where(Library.id.in_(c.allowed or [-1]))
     return {"musicFolders": {"musicFolder": [
@@ -1354,7 +1364,7 @@ def mijn_subsonic(request: Request, user: User = Depends(require_user)):
     try:
         from .admin_users import schakelaar
         uit = _sleutel_antwoord(request, user, _sleutel_van(db, user.id))
-        uit["enabled"] = schakelaar(db, "subsonic")
+        uit["enabled"] = schakelaar(db, "subsonic") and not bool(getattr(user, "is_review", False))
         return uit
     finally:
         db.close()

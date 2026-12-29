@@ -526,3 +526,136 @@ class ZangScore(Base):
     noten: Mapped[int] = mapped_column(Integer, default=0)
     reeks: Mapped[int] = mapped_column(Integer, default=0)
     gemaakt: Mapped[int] = mapped_column(Integer, default=0)
+
+
+# ── Films (routers/films.py, video_scanner.py) ───────────────────────────────
+class Movie(Base):
+    """Eén film in een bibliotheek met kind="movies".
+
+    Het bestand blijft waar het staat (alleen-lezen, onder VIDEO_DIR); hier staat
+    wat de scanner eruit haalde (ffprobe) en wat TMDb erbij gaf. Lijsten zoals
+    genres en cast staan als JSON-tekst: ze worden alleen getoond, nooit
+    doorzocht, dus een eigen tabel zou alleen joins opleveren.
+    """
+    __tablename__ = "movies"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    library_id: Mapped[int] = mapped_column(ForeignKey("libraries.id"), index=True)
+    path: Mapped[str] = mapped_column(String, index=True)
+    mtime: Mapped[int] = mapped_column(Integer, default=0)
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    added_at: Mapped[int] = mapped_column(Integer, default=0, index=True)
+
+    title: Mapped[str] = mapped_column(String, index=True)
+    sort_title: Mapped[str] = mapped_column(String, index=True, default="")
+    original_title: Mapped[str] = mapped_column(String, default="")
+    year: Mapped[int] = mapped_column(Integer, default=0)
+    summary: Mapped[str] = mapped_column(String, default="")
+    tagline: Mapped[str] = mapped_column(String, default="")
+    genres: Mapped[str] = mapped_column(String, default="[]")      # JSON-lijst
+    cast: Mapped[str] = mapped_column(String, default="[]")        # JSON [{name, role, photo}]
+    director: Mapped[str] = mapped_column(String, default="")
+    rating: Mapped[float] = mapped_column(Float, default=0.0)       # TMDb-gemiddelde 0-10
+    content_rating: Mapped[str] = mapped_column(String, default="")  # bv. "12" (NL Kijkwijzer)
+    tmdb_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    # Handmatig gekoppeld in Beheer: dan laat een nieuwe scan de match staan.
+    tmdb_locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    poster_path: Mapped[str] = mapped_column(String, default="")    # onder DATA_DIR
+    backdrop_path: Mapped[str] = mapped_column(String, default="")
+
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    container: Mapped[str] = mapped_column(String, default="")      # mp4, matroska, ...
+    vcodec: Mapped[str] = mapped_column(String, default="")         # h264, hevc, ...
+    acodec: Mapped[str] = mapped_column(String, default="")         # aac, ac3, dts, ...
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
+    pix_fmt: Mapped[str] = mapped_column(String, default="")
+    # Audiosporen en ondertitels (ingebakken + losse .srt/.vtt) als JSON.
+    audio_tracks: Mapped[str] = mapped_column(String, default="[]")
+    subtitles: Mapped[str] = mapped_column(String, default="[]")
+    # Series: een aflevering is een Movie met show_id (0 = gewone film).
+    show_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    season: Mapped[int] = mapped_column(Integer, default=0)
+    episode: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class Show(Base):
+    """Een serie. De afleveringen zijn Movie-rijen met show_id = deze id, zodat
+    afspelen, voortgang, ondertitels en omzetten precies werken als bij films."""
+    __tablename__ = "shows"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    library_id: Mapped[int] = mapped_column(ForeignKey("libraries.id"), index=True)
+    path: Mapped[str] = mapped_column(String, index=True)   # map van de serie
+    added_at: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    title: Mapped[str] = mapped_column(String, index=True)
+    sort_title: Mapped[str] = mapped_column(String, default="")
+    original_title: Mapped[str] = mapped_column(String, default="")
+    year: Mapped[int] = mapped_column(Integer, default=0)
+    summary: Mapped[str] = mapped_column(String, default="")
+    genres: Mapped[str] = mapped_column(String, default="[]")
+    cast: Mapped[str] = mapped_column(String, default="[]")
+    creators: Mapped[str] = mapped_column(String, default="")
+    rating: Mapped[float] = mapped_column(Float, default=0.0)
+    content_rating: Mapped[str] = mapped_column(String, default="")
+    tmdb_id: Mapped[int] = mapped_column(Integer, default=0)
+    poster_path: Mapped[str] = mapped_column(String, default="")
+    backdrop_path: Mapped[str] = mapped_column(String, default="")
+
+
+class UserShowList(Base):
+    """"Mijn lijst" voor series."""
+    __tablename__ = "user_show_list"
+    __table_args__ = (UniqueConstraint("user_id", "show_id", name="uq_user_show_list"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    show_id: Mapped[int] = mapped_column(ForeignKey("shows.id"), index=True)
+    added_at: Mapped[int] = mapped_column(Integer, default=0, index=True)
+
+
+class UserMovieList(Base):
+    """"Mijn lijst": films die iemand later wil kijken."""
+    __tablename__ = "user_movie_list"
+    __table_args__ = (UniqueConstraint("user_id", "movie_id", name="uq_user_movie_list"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    movie_id: Mapped[int] = mapped_column(ForeignKey("movies.id"), index=True)
+    added_at: Mapped[int] = mapped_column(Integer, default=0, index=True)
+
+
+class UserMovieState(Base):
+    """Per gebruiker: waar je bleef, en of je hem gezien hebt."""
+    __tablename__ = "user_movie_state"
+    __table_args__ = (UniqueConstraint("user_id", "movie_id", name="uq_user_movie_state"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    movie_id: Mapped[int] = mapped_column(ForeignKey("movies.id"), index=True)
+    position_ms: Mapped[int] = mapped_column(Integer, default=0)
+    watched: Mapped[bool] = mapped_column(Boolean, default=False)
+    view_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[int] = mapped_column(Integer, default=0, index=True)
+
+
+class FilmProfiel(Base):
+    """Kijkprofiel bij Films ("Wie kijkt er?"), zoals bij Netflix.
+
+    Elk profiel heeft eigen voortgang, Mijn lijst en geschiedenis. Die staan in
+    user_movie_state / user_movie_list / user_show_list met als `user_id` de
+    *kijker-sleutel*: het hoofdprofiel gebruikt het echte user.id (zo blijft
+    alles van vóór de profielen gewoon van het hoofdprofiel), elk ander profiel
+    -profiel.id. Negatief botst nooit met een echte gebruiker; foreign_keys
+    staat in deze database uit. Zie films._kijker_sleutel.
+    """
+    __tablename__ = "film_profielen"
+    # AUTOINCREMENT: een id van een verwijderd profiel komt nooit terug (het
+    # is ook de kijker-sleutel, en een app kan hem nog bewaard hebben).
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    naam: Mapped[str] = mapped_column(String, default="")
+    kleur: Mapped[str] = mapped_column(String, default="#e50914")
+    avatar: Mapped[str] = mapped_column(String, default="🙂")
+    kind: Mapped[bool] = mapped_column(Boolean, default=False)
+    hoofd: Mapped[bool] = mapped_column(Boolean, default=False)
+    # sha256(zout + pin); leeg = geen pincode.
+    pin_hash: Mapped[str] = mapped_column(String, default="")
+    pin_zout: Mapped[str] = mapped_column(String, default="")
+    aangemaakt: Mapped[int] = mapped_column(Integer, default=0)

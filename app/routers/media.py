@@ -61,7 +61,7 @@ def sections(user: User = Depends(require_user)):
     db = SessionLocal()
     try:
         allowed = _allowed(db, user)
-        libs = list(db.execute(select(Library).order_by(Library.id)).scalars())
+        libs = list(db.execute(select(Library).where(Library.kind != "movies").order_by(Library.id)).scalars())
         directory = []
         for lib in libs:
             if allowed is not None and lib.id not in allowed:
@@ -818,10 +818,14 @@ def hub_search(query: str = Query(""), user: User = Depends(require_user),
             n = _vouw(naam or "")
             if not n or not hele:
                 return 0
+            # Exact de artiest: zwaarder dan een titel die met de naam begint
+            # ("Adele - C'est Bon" van een coverband kreeg ~715 en won van
+            # Adele's eigen nummers met ~450). Een titel die precies zo heet
+            # (1000) wint nog steeds.
             if n == hele:
-                return 400
+                return 750
             if n.startswith(hele + " ") or n.startswith(hele):
-                return 200
+                return 300
             return 0
 
         tracks, artists, albums = [], [], []

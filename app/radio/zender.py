@@ -173,6 +173,8 @@ class Zender:
         # Het programma van het laatst ingeplande nummer: verandert het, dan
         # kondigt de presentator het nieuwe aan.
         self._programma_gepland: str | None = None
+        # De Kerstradio (programma.kerst_programma), alleen in december gevuld.
+        self._kerst: programma.Programma | None = None
         self._inst: dict = {}
         self._inst_ts = 0.0
         self._laatst_gepland: int | None = None
@@ -348,13 +350,24 @@ class Zender:
             # pool vullen voor wat er de komende uren loopt.
             self._week = programma.laad_week(self.map)
             ids, sleutels, albums = blokkeer.filter_van(blokkeer.lees(self.map))
-            pool = rotatie.bouw_pool(db, config.RADIO_BIBLIOTHEKEN or None,
-                                     programma.komende(time.time(), 3, self._week), albums)
+            komend = programma.komende(time.time(), 3, self._week)
+            # Rond kerst altijd de kerstnummers klaarzetten, ook met de knop uit:
+            # dan werkt aanzetten in Beheer binnen een halve minuut.
+            nu = time.time()
+            if programma.kerst_periode(nu) or programma.kerst_periode(nu + 3 * 3600):
+                kerst = programma.kerst_programma(
+                    k for k in rotatie.kerst_ids(db, config.RADIO_BIBLIOTHEKEN or None) if k not in ids)
+                komend = list(komend) + [kerst]
+                log.info("radio: kerstradio klaar met %d nummers", len(kerst.ids))
+            else:
+                kerst = None
+            pool = rotatie.bouw_pool(db, config.RADIO_BIBLIOTHEKEN or None, komend, albums)
             pool = [k for k in pool if k.id not in ids and k.sleutel not in sleutels]
         finally:
             db.close()
         with self._slot:
             self._pool, self._pool_ts = pool, time.time()
+            self._kerst = kerst
         if not pool:
             self.fout = "geen nummers in de bibliotheek"
 
@@ -365,7 +378,7 @@ class Zender:
         luisteraars eruit liggen."""
         if time.time() - self._inst_ts < 30 and self._inst:
             return self._inst
-        inst = {"presentator": True, "programmering": True, "overvloei": config.RADIO_OVERVLOEI_S,
+        inst = {"presentator": True, "programmering": True, "kerst": False, "overvloei": config.RADIO_OVERVLOEI_S,
                 "duck": -config.RADIO_DUCK_DB, "praat_elke": planning.MAX_TUSSEN,
                 "artiest_afstand": rotatie.ARTIEST_AFSTAND,
                 "herhaal_uur": rotatie.NUMMER_AFSTAND_S / 3600}
@@ -376,6 +389,7 @@ class Zender:
                 inst = {
                     "presentator": schakelaar(db, "radio-presentator"),
                     "programmering": schakelaar(db, "radio-programmering"),
+                    "kerst": schakelaar(db, "radio-kerst"),
                     "overvloei": getal(db, "radio-overvloei"),
                     "duck": getal(db, "radio-duck"),
                     "praat_elke": getal(db, "radio-praat-elke"),
@@ -391,6 +405,24 @@ class Zender:
         self.menger.overvloei = int(float(inst["overvloei"]) * RATE)
         self.menger.duck = db_naar_lineair(-float(inst["duck"]))
         return inst
+
+    def kerst_op(self, ts: float) -> bool:
+        """Draait de Kerstradio op tijdstip `ts`? Knop aan, 1–26 december, en
+        genoeg kerstnummers (anders gewoon het schema)."""
+        k = self._kerst
+        return (k is not None and len(k.ids) >= rotatie.MIN_PROGRAMMA
+                and programma.kerst_periode(ts) and bool(self.instellingen().get("kerst")))
+
+    def blok(self, ts: float) -> programma.Blok:
+        """Het programma op tijdstip `ts`: de Kerstradio als die loopt, anders
+        het weekschema."""
+        if self.kerst_op(ts):
+            return programma.kerst_blok(ts, self._kerst)
+        return programma.blok_op(ts, self._week)
+
+    def met_programma(self, ts: float | None = None) -> bool:
+        """Laat de app een programma zien (schema aan, of de Kerstradio loopt)?"""
+        return bool(self.instellingen()["programmering"]) or self.kerst_op(ts or time.time())
 
     def _verwachte_aanvang(self) -> float:
         """Wanneer een luisteraar het volgende in te plannen nummer ongeveer
@@ -414,15 +446,16 @@ class Zender:
             aanvang = self._verwachte_aanvang()
             inst = self.instellingen()
             deel = rotatie.dagdeel(time.localtime(aanvang).tm_hour)
-            blok = programma.blok_op(aanvang, self._week)
+            blok = self.blok(aanvang)
+            met_prog = inst["programmering"] or self.kerst_op(aanvang)
             k = rotatie.kies(self._pool, self._recent(), aanvang, deel, self._rng,
-                             programma=blok.programma if inst["programmering"] else None,
+                             programma=blok.programma if met_prog else None,
                              artiest_afstand=int(inst["artiest_afstand"]),
                              nummer_s=float(inst["herhaal_uur"]) * 3600)
             if k is None:
                 return None
             soort = uur = None
-            nieuw_programma = (inst["programmering"] and self._programma_gepland is not None
+            nieuw_programma = (met_prog and self._programma_gepland is not None
                                and blok.programma.naam != self._programma_gepland)
             vorig_programma, self._programma_gepland = self._programma_gepland, blok.programma.naam
             if not snel and self.met_presentator and inst["presentator"] and self._laatst_gepland:
@@ -445,7 +478,7 @@ class Zender:
                 self._sinds += 1
 
         item = self._maak_item(k, vorig_id, snel)
-        if item is not None and inst["programmering"]:
+        if item is not None and met_prog:
             item.info["programma"] = blok.programma.naam
         with self._slot:
             if item is None:
@@ -513,7 +546,7 @@ class Zender:
             feiten, hoeken = presentator.feiten_voor(volgend, vorig, lt.tm_hour, lt.tm_min,
                                                      lt.tm_wday)
             if soort == "programma":
-                p = programma.blok_op(aanvang, self._week).programma
+                p = self.blok(aanvang).programma
                 feiten["programma"] = {"naam": p.naam, "wat": p.sfeer}
         finally:
             db.close()

@@ -16,6 +16,9 @@ def _bool(name: str, default: bool = False) -> bool:
 
 MUSIC_DIR = Path(os.environ.get("MUSIC_DIR", "/music"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+# Films (bibliotheken met kind="movies"). Net als /music alleen-lezen gekoppeld;
+# de server schrijft hier nooit. Posters en omzettingen gaan naar DATA_DIR.
+VIDEO_DIR = Path(os.environ.get("VIDEO_DIR", "/video"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 ARTWORK_DIR = DATA_DIR / "artwork"
@@ -66,6 +69,15 @@ PORT = int(os.environ.get("PORT", "32400") or 32400)
 # stilvalt. Twaalf is ruim: het drukste moment ooit gemeten was zes luisteraars
 # in totaal, omzetting of niet.
 MAX_TRANSCODES = int(os.environ.get("JLTAMP_MAX_TRANSCODES", "12") or 12)
+
+# Video omzetten is van een andere orde: één libx264-proces voor 1080p pakt
+# 300 à 500 MB en een paar kernen. Alleen het geluid omzetten (video kopiëren)
+# is goedkoop, maar telt voor de eenvoud ook als één plek. Twee is genoeg voor
+# een huishouden en laat de muziek in dezelfde container ademruimte.
+MAX_VIDEO_TRANSCODES = int(os.environ.get("JLTAMP_MAX_VIDEO_TRANSCODES", "2") or 2)
+# TMDb-sleutel (v3 API key of v4 read-token). Ook in te stellen via Beheer
+# (meta "tmdb-sleutel"); die gaat voor.
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "")
 
 
 # ── JLTamp Radio (app/radio) ─────────────────────────────────────────────────
@@ -182,6 +194,34 @@ def available_music_roots() -> list[dict]:
     except OSError:
         pass
     return roots
+
+
+def available_video_roots() -> list[dict]:
+    """Zoals available_music_roots, maar voor films onder VIDEO_DIR."""
+    roots: list[dict] = []
+    base = VIDEO_DIR
+    try:
+        if base.exists():
+            roots.append({"path": str(base), "name": base.name or "video"})
+            for child in sorted(base.iterdir()):
+                try:
+                    if child.is_dir() and not child.name.startswith("@"):
+                        roots.append({"path": str(child), "name": child.name})
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return roots
+
+
+def video_path_is_allowed(path: str) -> bool:
+    """Een filmmap moet onder VIDEO_DIR liggen."""
+    try:
+        p = Path(path).resolve()
+        base = VIDEO_DIR.resolve()
+        return p == base or base in p.parents
+    except Exception:
+        return False
 
 
 def path_is_allowed(path: str) -> bool:

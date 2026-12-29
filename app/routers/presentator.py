@@ -227,7 +227,7 @@ def status(user: User = Depends(require_user), taal: str = "nl"):
     """Kan de presentator hier iets, in deze taal? De app laat de instelling dan zien."""
     db = SessionLocal()
     try:
-        aan = schakelaar(db, "presentator")
+        aan = schakelaar(db, "presentator") and not bool(getattr(user, "is_review", False))
     finally:
         db.close()
     stem = _stem_beschikbaar(taal_van(taal))

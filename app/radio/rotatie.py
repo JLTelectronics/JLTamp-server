@@ -116,7 +116,7 @@ def kies(kandidaten: list[Kandidaat], recent: list[Gespeeld], nu: float,
     if programma is not None:
         hits = programma.hits
         if programma.heeft_filter:
-            passend = [k for k in kandidaten if programma.past(k.jaar, k.genre)]
+            passend = [k for k in kandidaten if programma.past(k.jaar, k.genre, k.id)]
             if len(passend) >= MIN_PROGRAMMA:
                 kandidaten = passend
     # De strengste trap komt uit de instellingen (Beheer → Radio); daarna
@@ -250,6 +250,9 @@ def bouw_pool(db, bibliotheken: list[int] | None = None, programmas=(),
         if not p.heeft_filter:
             continue
         q = select(Track)
+        if p.ids:
+            # Een programma op id (de Kerstradio): al die nummers erbij.
+            q = q.where(Track.id.in_(list(p.ids)))
         if p.jaren:
             q = q.where(Track.year >= p.jaren[0], Track.year <= p.jaren[1])
         if p.genres:
@@ -259,15 +262,45 @@ def bouw_pool(db, bibliotheken: list[int] | None = None, programmas=(),
         if geen_albums:
             q = q.where(Track.album_id.notin_(list(geen_albums)))
         erbij = 0
-        for t in db.execute(q.order_by(func.random()).limit(_PROGRAMMA_GREEP * 2)).scalars():
-            if erbij >= _PROGRAMMA_GREEP:
+        greep = max(_PROGRAMMA_GREEP, len(p.ids))
+        for t in db.execute(q.order_by(func.random()).limit(greep * 2)).scalars():
+            if erbij >= greep:
                 break
             if _bruikbaar(t, bibliotheken):
                 k = _kandidaat(t, _BREEDTE_GEWICHT)
-                if p.past(k.jaar, k.genre) and k.sleutel not in pool:
+                if p.past(k.jaar, k.genre, k.id) and k.sleutel not in pool:
                     pool[k.sleutel] = k
                     erbij += 1
         log.info("radio: %s: %d nummers erbij", p.naam, erbij)
     uit = [k for k in pool.values() if k.album_id not in geen_albums] if geen_albums else list(pool.values())
     log.info("radio: pool van %d nummers (%d bekend)", len(uit), bekend)
+    return uit
+
+
+def kerst_ids(db, bibliotheken: list[int] | None = None, woorden: tuple[str, ...] = (),
+              max_: int = 3000) -> list[int]:
+    """Alle kerstnummers die op de radio mogen (titel of album), voor de
+    Kerstradio (programma.kerst_programma). Hoogstens vier per album, anders
+    is het de hele dag één kerstplaat."""
+    from .programma import KERST_WOORDEN
+    woorden = woorden or KERST_WOORDEN
+    voorwaarden = []
+    for w in woorden:
+        voorwaarden.append(func.lower(Track.title).contains(w))
+        voorwaarden.append(func.lower(Track.album_title).contains(w))
+    q = select(Track).where(or_(*voorwaarden))
+    if bibliotheken:
+        q = q.where(Track.library_id.in_(bibliotheken))
+    uit: list[int] = []
+    per: dict[int, int] = {}
+    for t in db.execute(q.order_by(func.random()).limit(max_ * 3)).scalars():
+        if not _bruikbaar(t, bibliotheken):
+            continue
+        al = t.album_id or 0
+        if per.get(al, 0) >= 4:
+            continue
+        per[al] = per.get(al, 0) + 1
+        uit.append(t.id)
+        if len(uit) >= max_:
+            break
     return uit

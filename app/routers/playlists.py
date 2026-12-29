@@ -16,7 +16,7 @@ import secrets
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, func, or_, and_
 
 from ..deps import require_user, accessible_library_ids, _user_for_token
 from ..db import SessionLocal
@@ -231,7 +231,10 @@ def list_playlists(user: User = Depends(require_user), playlistType: str = "audi
             select(Playlist)
             .where(or_(Playlist.user_id == user.id,
                        Playlist.id.in_(member_pl_ids),
-                       Playlist.is_public.is_(True)))
+                       # de lijsten van het huis (Top 40,
+                       # viraal) niet voor een beoordelaar.
+                       and_(Playlist.is_public.is_(True),
+                            not bool(getattr(user, "is_review", False)))))
             # ⚠️ Hier heeft even gestaan: alles met een `feed` eruit filteren,
             # zodat de lijsten van JLTamp niet tussen je eigen afspeellijsten
             # staan. Dat werkte — en het haalde meteen het blok "Van JLTamp" van
@@ -271,6 +274,17 @@ def playlist_items(rk: str, user: User = Depends(require_user)):
             .where(PlaylistItem.playlist_id == pid)
             .order_by(PlaylistItem.position)
         ).all()
+        # Alleen nummers uit bibliotheken waar je bij mag: een openbare lijst
+        # liet anders titels en hoezen zien die je toch niet kunt afspelen.
+        _mag = accessible_library_ids(db, user)
+        if _mag is not None:
+            rows = [(pi, t) for pi, t in rows if t.library_id in set(_mag)]
+        # Bieb-knop op FLAC (zie bieb_versie): elk nummer als FLAC-versie, of weg.
+        bieb = getattr(user, "_bieb", None)
+        if bieb:
+            from ..bieb_versie import in_bieb
+            vervang = in_bieb(db, [t for _, t in rows], bieb)
+            rows = [(pi, v) for (pi, _), v in zip(rows, vervang) if v is not None]
         states = track_states(db, user.id, [t for _, t in rows])
         # Batch-load the "added by" users for attribution.
         adder_ids = {pi.added_by for pi, _ in rows if pi.added_by}

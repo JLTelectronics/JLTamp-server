@@ -29,9 +29,15 @@ services:
       # IMPORT_CLIENT_SECRET still work.
       # SPOTIFY_CLIENT_ID: ""
       # SPOTIFY_CLIENT_SECRET: ""
+      #
+      # Optional free TMDb key (themoviedb.org) for movie posters, plots and cast.
+      # Can also be entered in Admin.
+      # TMDB_API_KEY: ""
     volumes:
       # ── EDIT THIS: point the left side at your music folder on the server ──
       - /path/to/your/music:/music:ro
+      # Optional: movies (libraries of type "movies"), also read-only.
+      # - /path/to/your/movies:/video:ro
       # Persistent server data (SQLite DB + artwork cache). Survives rebuilds.
       - jltamp-data:/data
 

@@ -65,8 +65,11 @@ META_TOP40 = "chart_top40"
 #
 #   feed → (standaardtitel, waar de namen bewaard blijven)
 FEED_VIRAAL = "viraal"
+# Een wereldwijde lijst, met de hand gevuld: POST hem naar /charts/lijst/global40.
+FEED_GLOBAL = "global40"
 EXTERNE_LIJSTEN: dict[str, tuple[str, str]] = {
     FEED_TOP40: (STANDAARD_TITEL, META_TOP40),
+    FEED_GLOBAL: ("Global Top 40", "chart_global40"),
     FEED_VIRAAL: ("Viraal", "chart_viraal"),
 }
 # Waar Viraal vandaan komt.
@@ -824,6 +827,16 @@ def _blok_ids(db, user: User, feed: str) -> tuple[str, list[int]]:
     return str(huis.get("titel") or _titel_van(feed, False)), list(huis.get("ids") or [])
 
 
+def _aantal_in_bieb(db, ids: list[int], bieb) -> int:
+    """Bieb-knop op FLAC: hoeveel van deze nummers er als FLAC-versie zijn
+    (zelfde telling als lees_blok_items, anders zegt de tegel 39 en de lijst 14)."""
+    if not bieb or not ids:
+        return len(ids)
+    from ..bieb_versie import in_bieb
+    tracks = list(db.execute(select(Track).where(Track.id.in_(ids))).scalars())
+    return sum(1 for t in in_bieb(db, tracks, bieb) if t is not None)
+
+
 def _tegel(feed: str, titel: str, aantal: int, nu: int) -> dict:
     """Een tegel in de vorm die de app van een afspeellijst kent.
 
@@ -872,8 +885,11 @@ def lees_blok(user: User = Depends(require_user)):
             titel, ids = _extern_ids(db, feed)
             if not ids:
                 continue
+            aantal = _aantal_in_bieb(db, ids, getattr(user, "_bieb", None))
+            if not aantal:
+                continue
             pl = _lijst_van(db, feed)
-            tegel = _tegel(feed, titel, len(ids), nu)
+            tegel = _tegel(feed, titel, aantal, nu)
             # Het weeknummer onder de banner komt van wanneer de lijst gevuld is.
             tegel["updatedAt"] = int((pl.updated_at if pl else 0) or nu)
             uit.append(tegel)
@@ -891,7 +907,10 @@ def lees_blok(user: User = Depends(require_user)):
                 # Een tegel zonder nummers is een deur naar een lege kamer. Op
                 # sommige dagen is "Op deze dag" gewoon leeg.
                 continue
-            uit.append(_tegel(feed, str(bron.get("titel") or feed), len(ids), nu))
+            aantal = _aantal_in_bieb(db, ids, getattr(user, "_bieb", None))
+            if not aantal:
+                continue
+            uit.append(_tegel(feed, str(bron.get("titel") or feed), aantal, nu))
         db.commit()
         # Wat de beheerder in Beheer → Beginscherm verborgen heeft.
         try:
@@ -915,7 +934,12 @@ def lees_blok_items(feed: str, user: User = Depends(require_user)):
         db.commit()
         if not ids:
             return container([])
+        bieb = getattr(user, "_bieb", None)
+        user_bieb = bieb
+        if bieb:
+            user._bieb = None  # eerst alles wat je mag zien, dan omruilen
         allowed = accessible_library_ids(db, user)
+        user._bieb = user_bieb
         stmt = select(Track).where(Track.id.in_(ids))
         if allowed is not None:
             stmt = stmt.where(Track.library_id.in_(allowed or [-1]))
@@ -923,6 +947,10 @@ def lees_blok_items(feed: str, user: User = Depends(require_user)):
         # De volgorde van de lijst aanhouden: `IN` geeft hem in id-volgorde
         # terug, en bij "Op deze dag" of de Top 40 is de volgorde het verhaal.
         tracks = [per_id[i] for i in ids if i in per_id]
+        if bieb:
+            # Bieb-knop op FLAC: dezelfde nummers, als FLAC-versie (zie bieb_versie).
+            from ..bieb_versie import in_bieb
+            tracks = [t for t in in_bieb(db, tracks, bieb) if t is not None]
         states = track_states(db, user.id, tracks)
         return container([track_dict(t, state=states.get(t.id)) for t in tracks])
     finally:
@@ -1079,6 +1107,39 @@ def schakelaar_veilig(naam: str) -> bool:
         db.close()
 
 
+
+def _extra_instellingen(db, user) -> dict:
+    import datetime as _dt
+    try:
+        from .admin_users import getal, lees_standaard
+        kbps = getal(db, "max-kbps-buiten")
+        st = lees_standaard(db)
+    except Exception:
+        return {}
+    vanaf = st.get("wrappedVanaf") or ""
+    vandaag = _dt.date.today()
+    open_ = (not vanaf) or bool(user is not None and user.is_admin) or vandaag.month == 1 \
+        or vandaag.strftime("%m-%d") >= vanaf
+    return {"maxKbpsBuiten": int(kbps or 0),
+            "standaard": {"taal": st.get("taal") or "", "accent": st.get("accent") or "",
+                          "jltDicht": bool(st.get("jltDicht"))},
+            "wrappedOpen": bool(open_), "wrappedVanaf": vanaf}
+
+
+def _mededeling(db) -> dict | None:
+    """De mededeling op Home, of None als er geen is."""
+    rij = db.get(Meta, "mededeling")
+    if not rij or not rij.value:
+        return None
+    try:
+        m = json.loads(rij.value)
+    except Exception:
+        return None
+    tekst = str(m.get("tekst") or "").strip()
+    if not tekst:
+        return None
+    return {"id": str(m.get("id") or ""), "tekst": tekst[:400]}
+
 @router.get("/charts/looks")
 def lees_looks(user: User | None = Depends(optional_user)):
     """Hoe het blok "Van JLTamp" eruitziet. Zonder inloggen: dit is geen inhoud.
@@ -1118,6 +1179,17 @@ def lees_looks(user: User | None = Depends(optional_user)):
         uit["karaoke"] = False
         uit["herkennen"] = False
         uit["akkoorden"] = False
+        # alles wat op de Top 40 van top40.nl, songteksten,
+        # de AI op het LAN of de huisgenoten leunt, staat voor een beoordelaar
+        # uit. De app verbergt het dan (vlag false = weg; ontbreekt = aan).
+        uit["tijdmachine"] = False
+        uit["jaar"] = False          # Raad het jaar: rondes komen uit de Top 40
+        uit["zing"] = False          # Zing verder: demo is instrumentaal
+        uit["bingoSamen"] = False    # bingo.py weigert review al
+        uit["presentator"] = False
+        uit["ai"] = False
+        uit["subsonic"] = False
+        uit["radio"] = False
         # De speelhoek wél: hij staat in de notities voor de winkels en
         # gebruikt alleen de demobibliotheek. Uitzetten liet een beloofde
         # functie verdwijnen, en daar keurt een beoordelaar op af.
@@ -1151,7 +1223,18 @@ def lees_looks(user: User | None = Depends(optional_user)):
                  # Alleen gewone gebruikers worden tegengehouden; de beheerder
                  # moet er juist bij kunnen.
                  "onderhoudBlok": schakelaar(db, "onderhoud") and not (user is not None and user.is_admin),
-                 "onderhoudTekst": (onderhoud_rij.value if onderhoud_rij else "") or ""}
+                 "onderhoudTekst": (onderhoud_rij.value if onderhoud_rij else "") or "",
+                 # Tijdmachine en Raad het jaar hebben een archief met hitlijsten
+                 # nodig; dat zit niet in deze server. False = de app verbergt ze.
+                 "tijdmachine": False,
+                 "jaar": False,
+                 # Een mededeling van de beheerder bovenaan Home, voor iedereen.
+                 # `id` verandert bij elke nieuwe tekst, zodat wie hem wegtikte
+                 # een volgende wel weer ziet.
+                 "mededeling": _mededeling(db),
+                 # Buitenshuis hooguit zoveel kbps (0 = geen grens), wat een nieuwe
+                 # gebruiker als standaard krijgt, en of Wrapped al open is.
+                 **_extra_instellingen(db, user)}
         rij = db.get(Meta, META_LOOKS)
         if not rij or not rij.value:
             return {**LEEG_STIJL, "wensen": wensen, "albumWensen": albumwensen, "importeren": importeren, "karaoke": karaoke, "herkennen": herkennen, "akkoorden": akkoorden, **extra}

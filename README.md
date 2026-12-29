@@ -62,15 +62,16 @@ Docker container with SQLite, and needs no external account or cloud service.
 | **Library** | MP3, FLAC, ALAC, WAV, AAC, OGG and Opus. Multiple libraries, a built-in folder browser, incremental rescans, automatic album art and artist images, and loose singles grouped per folder. |
 | **Playback** | Crossfade with five curves, volume normalisation, quality selection for mobile data, offline downloads, and lyrics from `.lrc`/`.txt` files and tags (online lookup is opt-in). |
 | **Everywhere** | Android, iOS, iPadOS and the web; Android Auto and CarPlay; Chromecast, AirPlay route picker, and handoff between devices. |
+| **Movies and series (optional)** | Point a library at a video folder: resume points, *My list*, history, subtitles, viewing profiles with an optional PIN, automatic quality with on-the-fly conversion, and posters, plots and cast through your own free TMDb key. |
 | **Together** | *Listen Together* sessions kept in sync by the server, with reactions and host hand-over. Shared playlists with share codes and per-entry attribution. |
-| **Discovery** | Smart playlists, a home block of lists built from each user's own listening, *On this day*, *Year in review* and listening stats. |
-| **JLTamp Radio** | A 24/7 HLS station mixed from your library, with a weekly programme schedule, artist separation, loudness matching and optional spoken presenters. |
+| **Discovery** | Smart playlists, a home block of lists built from each user's own listening, *On this day*, *Year in review*, a personal *Your music* page and an optional weekly email. |
+| **JLTamp Radio** | A 24/7 HLS station mixed from your library, with a weekly programme schedule, artist separation, loudness matching and optional spoken presenters. A switch turns it into a Christmas station from 1 to 26 December. |
 | **Karaoke** | Vocals off or softly guided, lyrics aligned to the vocals, and estimated chords — computed once per track and cached. Sing along for points: the melody is measured from the separated vocals and your voice is compared to it on the device, in a full-screen game with falling notes, with a personal record and a scoreboard per song. |
 | **Play along** | Chords, a fretboard or a keyboard that follow the song, with a **Listen** mode that hears whether you play the right chord. Pitch and chord detection run on the phone itself; nothing leaves the device. **Practice** slows a song down without changing its pitch or warping the voice (Rubber Band R3), and can leave the guitar out. |
-| **Social** | Party mode where guests request and vote from their phone's browser without an account, music quiz games, and two-deck DJ mode. |
+| **Social** | Party mode where guests request and vote from their phone's browser without an account, music quiz games, music bingo in groups, and two-deck DJ mode. |
 | **Subsonic API** | Use Symfonium, Feishin, Substreamer, play:Sub, DSub or any other Subsonic/OpenSubsonic client with this server, alongside the JLTamp apps. |
 | **Import** | Rebuild a Spotify or Deezer playlist, album or track from a link by matching its track list against your own files — Spotify through its official Web API with your own key, Deezer through its public API (no key needed for public lists). Editorial lists from the platforms are kept apart as *Mixes*. |
-| **Administration** | Invite-based accounts (the invite email opens the JLTamp app on a phone), per-user library access and rights, a server overview, feature switches without restarts, maintenance mode and nightly database backups. Deleting an account removes everything of that user. |
+| **Administration** | Invite-based accounts (the invite email opens the JLTamp app on a phone), per-user library access and rights, a server overview, feature switches without restarts, an announcement on Home, limits for remote quality and simultaneous devices, maintenance mode and nightly database backups. Deleting an account removes everything of that user. |
 | **AI (optional)** | A separate, self-hosted engine for prompt-based playlists, weekly mixes, genre inference and a *New for you* list. |
 
 <p align="center">
@@ -301,6 +302,7 @@ All settings are environment variables; see [`.env.example`](.env.example) and
 | Variable | Default | Description |
 |---|---|---|
 | `MUSIC_DIR` | `/music` | Library path inside the container (read-only) |
+| `VIDEO_DIR` | `/video` | Movies and series inside the container (read-only, optional) |
 | `DATA_DIR` | `/data` | Database, artwork cache, backups |
 | `PORT` | `32400` | HTTP port |
 | `SERVER_NAME` | `JLTamp` | Name shown in the apps |
@@ -308,6 +310,8 @@ All settings are environment variables; see [`.env.example`](.env.example) and
 | `LOCAL_URL` | — | Optional LAN address(es) for faster streaming at home |
 | `RESCAN_INTERVAL_MIN` | `0` | Automatic rescan interval; `0` means manual only |
 | `JLTAMP_MAX_TRANSCODES` | `12` | Maximum concurrent ffmpeg transcodes |
+| `JLTAMP_MAX_VIDEO_TRANSCODES` | `2` | Maximum concurrent video conversions |
+| `TMDB_API_KEY` | — | Your own TMDb key for posters, plots and cast (also settable in Admin) |
 
 **Accounts**
 

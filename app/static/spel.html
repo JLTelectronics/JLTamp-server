@@ -84,6 +84,16 @@
   .knop { width: 100%; height: 52px; margin-top: 12px; border-radius: 26px; background: var(--accent); color: #1a0d33; font-weight: 900; font-size: 17px; }
   .knop:disabled { opacity: 0.5; }
   .fout { color: #ff8a8a; font-size: 14px; min-height: 18px; margin-top: 10px; }
+  /* Raad het jaar: een groot jaartal en een schuif. */
+  .jaarvak { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 14px; }
+  .jaargetal { font-size: 72px; font-weight: 900; text-align: center; font-variant-numeric: tabular-nums; line-height: 1; }
+  .hint { text-align: center; font-weight: 800; }
+  .hint small { display: block; color: var(--zacht); font-weight: 600; margin-top: 2px; }
+  input[type=range] { height: 44px; padding: 0; border: none; background: transparent; accent-color: var(--accent); }
+  .fijnrij { display: flex; gap: 12px; align-items: center; }
+  .fijnrij .knop { margin-top: 0; flex: 1; }
+  .rond { width: 52px; height: 52px; border-radius: 26px; background: var(--kaart); border: 1px solid var(--rand); font-size: 24px; font-weight: 900; flex: none; }
+  .rij .gok { color: var(--zacht); font-size: 13px; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -117,6 +127,9 @@
   let stand = null;
   let getekend = '';
   let klok = null;
+  let gokJaar = null;
+  let gokRonde = 0;
+  const TITELS = { jaar: 'Raad het jaar', zing: 'Zing verder', artiest: 'Wie is de artiest?' };
 
   const el = (tag, cls, tekst) => {
     const e = document.createElement(tag);
@@ -158,6 +171,7 @@
         r.append(el('span', 'foto letter', (p.bijnaam || '?').trim().charAt(0).toUpperCase()));
       }
       r.append(el('span', 'wie', p.bijnaam));
+      if (metErbij && p.gok != null) r.append(el('span', 'gok', p.gok));
       if (metErbij && p.erbij) r.append(el('span', 'erbij', '+' + p.erbij));
       r.append(el('span', 'pt', p.punten));
       l.append(r);
@@ -168,7 +182,9 @@
   function teken() {
     const s = stand;
     if (!s) return;
-    $('naam').textContent = s.naam ? `Raad het nummer · ${s.naam}` : 'Raad het nummer';
+    const titel = TITELS[s.soort] || 'Raad het nummer';
+    $('naam').textContent = s.naam ? `${titel} · ${s.naam}` : titel;
+    document.title = titel;
     const ik = s.ik;
     $('mijnPunten').hidden = !ik;
     if (ik) $('pt').textContent = ik.punten;
@@ -188,6 +204,35 @@
       m.append(el('p', null, `Wachten tot ${s.naam || 'de gastheer'} begint. ${s.spelers} ${s.spelers === 1 ? 'speler' : 'spelers'} binnen.`));
       if (s.ranglijst.length) m.append(ranglijst(s.ranglijst, ik && ik.bijnaam, false));
       vak.append(m);
+    } else if (s.fase === 'ronde' && s.soort === 'jaar') {
+      vak.append(el('div', 'ronde', s.rondes ? `Ronde ${s.ronde} van ${s.rondes}` : `Ronde ${s.ronde}`));
+      const b = el('div', 'balk'); b.append(el('div')); b.id = 'balk'; vak.append(b);
+      const v = el('div', 'jaarvak');
+      const o = s.opties && s.opties[0];
+      if (o) { const h = el('div', 'hint', o.titel); if (o.artiest) h.append(el('small', null, o.artiest)); v.append(h); }
+      else v.append(el('p', 'hint', 'Uit welk jaar is dit nummer?'));
+      const van = s.van || 1965, tot = s.tot || new Date().getFullYear();
+      if (s.ronde !== gokRonde) { gokRonde = s.ronde; gokJaar = null; }
+      if (s.gekozen != null) gokJaar = s.gekozen;
+      if (gokJaar == null || gokJaar < van || gokJaar > tot) gokJaar = Math.min(tot, Math.max(van, 1995));
+      const getal = el('div', 'jaargetal', gokJaar);
+      const schuif = el('input'); schuif.type = 'range'; schuif.min = van; schuif.max = tot; schuif.step = 1; schuif.value = gokJaar;
+      const zet = (j) => { gokJaar = Math.min(tot, Math.max(van, j)); getal.textContent = gokJaar; schuif.value = gokJaar; };
+      schuif.addEventListener('input', () => zet(Number(schuif.value)));
+      const klaar = s.gekozen != null;
+      schuif.disabled = klaar;
+      v.append(getal, schuif);
+      const rij = el('div', 'fijnrij');
+      const min = el('button', 'rond', '−'); min.addEventListener('click', () => { tril(10); zet(gokJaar - 1); });
+      const plus = el('button', 'rond', '+'); plus.addEventListener('click', () => { tril(10); zet(gokJaar + 1); });
+      const ok = el('button', 'knop', klaar ? 'Gekozen!' : 'Dit jaar');
+      ok.addEventListener('click', () => kies(gokJaar));
+      min.disabled = plus.disabled = ok.disabled = klaar;
+      rij.append(min, ok, plus);
+      v.append(rij);
+      if (klaar) { const w = el('p', null, 'Even wachten op de rest…'); w.style.textAlign = 'center'; v.append(w); }
+      vak.append(v);
+      zetKlok();
     } else if (s.fase === 'ronde') {
       vak.append(el('div', 'ronde', s.rondes ? `Ronde ${s.ronde} van ${s.rondes}` : `Ronde ${s.ronde}`));
       const b = el('div', 'balk'); b.append(el('div')); b.id = 'balk'; vak.append(b);
@@ -210,7 +255,15 @@
       zetKlok();
     } else if (s.fase === 'uitslag' || s.fase === 'einde') {
       const m = el('div', 'midden');
-      if (s.fase === 'uitslag') {
+      if (s.fase === 'uitslag' && s.soort === 'jaar') {
+        const verschil = s.gekozen != null && s.goed != null ? Math.abs(s.gekozen - s.goed) : null;
+        m.append(el('div', 'groot', verschil === 0 ? '🎯' : verschil == null ? '⏰' : verschil <= 2 ? '🎉' : '😬'));
+        m.append(el('h2', null, verschil == null ? 'Te laat!'
+          : (verschil === 0 ? 'Precies goed!' : verschil === 1 ? 'Eén jaar ernaast' : `${verschil} jaar ernaast`) + ` +${ik ? ik.erbij : 0}`));
+        const juist = s.opties && s.opties[0];
+        m.append(el('p', null, `Het was ${s.goed}` + (juist ? ` · “${juist.titel}”${juist.artiest ? ' van ' + juist.artiest : ''}` : '')));
+        if (verschil != null && verschil <= 2) tril([30, 40, 30]); else tril(120);
+      } else if (s.fase === 'uitslag') {
         const goed = s.gekozen != null && s.gekozen === s.goed;
         m.append(el('div', 'groot', goed ? '🎉' : s.gekozen == null ? '⏰' : '😬'));
         m.append(el('h2', null, goed ? `Goed! +${ik ? ik.erbij : 0}` : s.gekozen == null ? 'Te laat!' : 'Helaas!'));

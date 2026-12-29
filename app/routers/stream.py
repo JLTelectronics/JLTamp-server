@@ -92,11 +92,137 @@ def _track_from_key(rk: str, user: User) -> Track:
 
 
 # Direct play: /library/parts/{rk}/file.ext  (FileResponse handles Range).
+# ── Apparaten tegelijk (Beheer → Server: "max-streams") ──────────────────────
+# Per account onthouden welke apparaten (X-Plex-Client-Identifier) de laatste
+# acht minuten een nummer begonnen. Zit je op het maximum, dan krijgt een
+# NIEUW apparaat een 429; wie al speelt merkt niets. Beheerders tellen niet.
+_STREAMS: dict[int, dict[str, float]] = {}
+
+
+def _streams_ok(request: Request, user: User) -> None:
+    import time as _t
+    if getattr(user, "is_admin", False):
+        return
+    try:
+        from .admin_users import getal
+        db = SessionLocal()
+        try:
+            maxi = getal(db, "max-streams")
+        finally:
+            db.close()
+    except Exception:
+        return
+    if not maxi:
+        return
+    cid = (request.query_params.get("X-Plex-Client-Identifier")
+           or request.headers.get("x-plex-client-identifier") or "")
+    if not cid:
+        return
+    nu = _t.time()
+    mijn = _STREAMS.setdefault(user.id, {})
+    for k in [k for k, v in mijn.items() if nu - v > 480]:
+        mijn.pop(k, None)
+    if cid not in mijn and len(mijn) >= maxi:
+        raise HTTPException(429, f"Je luistert al op {len(mijn)} apparaten tegelijk (maximaal {maxi}).")
+    mijn[cid] = nu
+
+
 @router.get("/library/parts/{rk}/{filename:path}")
-def part(rk: str, user: User = Depends(require_user)):
+def part(rk: str, request: Request, user: User = Depends(require_user)):
+    _streams_ok(request, user)
     t = _track_from_key(rk, user)
     ctype = _CONTENT_TYPES.get((t.ext or "").lstrip("."), "application/octet-stream")
     return FileResponse(t.path, media_type=ctype, filename=None)
+
+
+# ── Mobiel: een verliesvrij nummer als mp3, maar wél doorspoelbaar ───────────
+#
+# Over 4G/5G laat de app FLAC omzetten om data te sparen. De gewone omzetting
+# hieronder is een pijp: hij begint bij nul en kan niet doorspoelen. Dat is
+# prima voor een Chromecast, niet voor iemand die in de auto naar het refrein
+# wil. Daarom zet deze route het hele nummer één keer om naar een bestand
+# (een paar seconden voor een nummer van vier minuten) en geeft daarna dat
+# bestand, met Range, net als direct afspelen. Het volgende verzoek, of de
+# volgende luisteraar, krijgt het meteen uit de cache.
+#
+# Zit het omzetten vol, of mislukt het, dan gewoon het origineel: liever een
+# keer veel data dan een nummer dat niet speelt.
+from pathlib import Path as _Pad
+import os as _os
+import time as _time
+
+MOBIEL_CACHE = _Pad(_os.environ.get("JLTAMP_MOBIEL_CACHE", "/data/mobiel-cache"))
+MOBIEL_MAX_BYTES = int(float(_os.environ.get("JLTAMP_MOBIEL_CACHE_GB", "8")) * 1024 ** 3)
+_mobiel_slot: dict[str, threading.Lock] = {}
+_mobiel_slot_lock = threading.Lock()
+
+
+def _mobiel_opruimen() -> None:
+    """Houd de cache onder de grens: het langst niet gebruikte eerst weg."""
+    try:
+        bestanden = [(f.stat().st_atime, f.stat().st_size, f) for f in MOBIEL_CACHE.glob("*.mp3")]
+    except FileNotFoundError:
+        return
+    totaal = sum(b for _, b, _ in bestanden)
+    for _, grootte, f in sorted(bestanden):
+        if totaal <= MOBIEL_MAX_BYTES:
+            break
+        try:
+            f.unlink(); totaal -= grootte
+        except OSError:
+            pass
+
+
+@router.get("/library/mobiel/{rk}.mp3")
+def mobiel(rk: str, request: Request, kbps: int = 320, user: User = Depends(require_user)):
+    _streams_ok(request, user)
+    t = _track_from_key(rk, user)
+    k = int(kbps or 320)
+    kbps = 96 if k <= 96 else 128 if k <= 128 else 160 if k <= 160 else 320
+    ext = (t.ext or "").lstrip(".").lower()
+    origineel = FileResponse(t.path, media_type=_CONTENT_TYPES.get(ext, "application/octet-stream"))
+    # Al gecomprimeerd: alleen omzetten als er om minder dan 320 gevraagd wordt
+    # (de instelling "Op mobiel netwerk" geldt ook in de gewone bibliotheek).
+    if ext in ("mp3", "aac", "m4a", "mp4", "ogg", "opus") and kbps >= 320:
+        return origineel
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return origineel
+    MOBIEL_CACHE.mkdir(parents=True, exist_ok=True)
+    # mtime in de naam: wordt het bestand vervangen (mp3 → FLAC), dan een nieuwe.
+    doel = MOBIEL_CACHE / f"{t.id}-{int(t.mtime or 0)}-{kbps}.mp3"
+    with _mobiel_slot_lock:
+        lock = _mobiel_slot.setdefault(doel.name, threading.Lock())
+    with lock:  # twee verzoeken voor hetzelfde nummer: één keer omzetten
+        if not doel.exists():
+            if not _neem_plek():
+                log.warning("mobiel omzetten zit vol — origineel voor %s", t.id)
+                return origineel
+            tmp = doel.with_suffix(".tmp")
+            proc = subprocess.Popen(
+                [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", t.path,
+                 "-vn", "-map", "0:a:0", "-map_metadata", "-1", "-f", "mp3",
+                 "-b:a", f"{kbps}k", str(tmp)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _bewaar(proc)
+            try:
+                code = proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                proc.kill(); code = -1
+            finally:
+                _geef_terug(proc)
+            if code != 0 or not tmp.exists():
+                tmp.unlink(missing_ok=True)
+                log.warning("mobiel omzetten mislukt (%s) — origineel voor %s", code, t.id)
+                return origineel
+            tmp.replace(doel)
+            threading.Thread(target=_mobiel_opruimen, daemon=True).start()
+        else:
+            try:
+                _os.utime(doel, (_time.time(), doel.stat().st_mtime))
+            except OSError:
+                pass
+    return FileResponse(str(doel), media_type="audio/mpeg")
 
 
 # Transcode fallback: /music/:/transcode/universal/start.mp3?path=/library/metadata/{rk}&...

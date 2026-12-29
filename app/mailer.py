@@ -433,3 +433,46 @@ def send_new_music(to_email: str, server_name: str, album_count: int,
             log.warning("kon hoes niet aan mail hangen: %s", e)
     send_async(msg)
     return True
+
+
+
+def send_week(to_email: str, name: str, server_name: str, data: dict,
+              base_url: str | None = None) -> bool:
+    """Je week in muziek: hoeveel, je artiest van de week en je top 5."""
+    if not configured():
+        return False
+    root = (PUBLIC_URL or base_url or "").rstrip("/")
+    uren = round((data.get("ms") or 0) / 3600000, 1)
+    top = data.get("artiest") or ""
+    nummers = data.get("nummers") or []
+    lines = [f"Hoi {name},", "", f"Deze week luisterde je {uren} uur naar {data.get('plays', 0)} nummers."]
+    if top:
+        lines.append(f"Je artiest van de week: {top}.")
+    if nummers:
+        lines += ["", "Je top 5:"] + [f"{i + 1}. {n['title']} — {n['artist']}" for i, n in enumerate(nummers)]
+    if root:
+        lines += ["", f"Open JLTamp: {root}"]
+    lines += ["", "Geen weekmail meer? Zet hem uit in JLTamp → Instellingen → Meldingen."]
+    msg = EmailMessage()
+    msg["Subject"] = f"Je week in muziek: {uren} uur" + (f", vooral {top}" if top else "")
+    msg["From"] = SMTP_FROM
+    msg["To"] = to_email
+    msg["Reply-To"] = "no-reply@your-domain.example"
+    msg.set_content("\n".join(lines))
+    rijen = "".join(
+        f'<tr><td style="padding:9px 0;border-top:1px solid {_BORDER};color:{_TEXT_3};width:28px;font-weight:700">{i + 1}</td>'
+        f'<td style="padding:9px 4px;border-top:1px solid {_BORDER};text-align:left">'
+        f'<span style="color:{_TEXT};font-size:15px;font-weight:600">{_html.escape(n["title"])}</span><br>'
+        f'<span style="color:{_TEXT_2};font-size:13px">{_html.escape(n["artist"])}</span></td></tr>'
+        for i, n in enumerate(nummers))
+    body = (_p(f'Deze week luisterde je <b style="color:{_ACCENT}">{uren} uur</b> naar '
+               f'<b style="color:{_ACCENT}">{data.get("plays", 0)}</b> nummers.', "0 0 18px")
+            + (_p(f'Je artiest van de week: <b style="color:{_TEXT}">{_html.escape(top)}</b>', "0 0 18px") if top else "")
+            + (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+               f'style="border-collapse:collapse">{rijen}</table>' if rijen else "")
+            + (f'<div style="margin-top:26px">{_button(root, "Open in JLTamp")}</div>' if root else ""))
+    footer = "Geen weekmail meer? Zet hem uit in JLTamp → Instellingen → Meldingen."
+    msg.add_alternative(_shell(f"Je week in muziek, {name}", body, footer), subtype="html")
+    _attach_logo(msg)
+    send_async(msg)
+    return True
