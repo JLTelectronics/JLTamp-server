@@ -45,7 +45,7 @@ logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("jltamp")
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 
 @asynccontextmanager

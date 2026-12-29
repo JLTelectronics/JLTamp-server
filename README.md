@@ -40,7 +40,15 @@ Docker container with SQLite, and needs no external account or cloud service.
 
 > **Live demo:** [demo.jltamp.nl](https://demo.jltamp.nl) (user `demo`, password `demo`). Resets every night. Details and music credits in [docs/DEMO.md](docs/DEMO.md).
 
-<p align="center"><img src="docs/demo.webp" alt="JLTamp web player: home, album, playback, search and library" width="900"></p>
+<p align="center"><img src="docs/demo.webp" alt="JLTamp web player: home, library, album, search and queue" width="900"></p>
+
+<p align="center">
+  <img src="docs/screenshots/web-home.jpg" alt="Web player: home" width="48%">
+  <img src="docs/screenshots/web-album.jpg" alt="Web player: album" width="48%">
+  <img src="docs/screenshots/web-search.jpg" alt="Web player: search" width="48%">
+  <img src="docs/screenshots/web-queue.jpg" alt="Web player: queue" width="48%">
+</p>
+<p align="center"><sub>The web player on a wide screen. Its colours follow the cover of the song that is playing.</sub></p>
 
 ## Contents
 
